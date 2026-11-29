@@ -9,7 +9,7 @@ import { defaultReminderTimeZone, formatReminder, planReminder, reminderRequest 
 import { reminders } from './reminders.js';
 import { findCategory } from './categories.js';
 import { AGENT_CONFIRM_TTL_MS, agentCandidates, findEntries, logConversation, reminderCandidates } from './agent.js';
-import { findReferencedEntries, isRescheduleRequest, proposeReschedule, resolveReminderReference } from './reminderContext.js';
+import { findReferencedEntries, findSearchReference, isRescheduleRequest, proposeReschedule, resolveReminderReference, saveSearchReference } from './reminderContext.js';
 
 export interface TelegramBotLog {
   info: (msg: string) => void;
@@ -135,9 +135,11 @@ export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL }: Tele
     draft: TelegramDraft,
     result: NonNullable<ReturnType<typeof drafts.confirmReminder>>,
   ) {
-    const text = result.expired
-      ? 'Это время уже прошло. На когда перенести напоминание?'
-      : `✓ Напомню ${formatReminder(result.dueAt, result.timeZone)}
+    const text = 'stale' in result
+      ? 'Карточка или напоминание изменились. Ничего не создано. Повтори запрос.'
+      : result.expired
+        ? 'Это время уже прошло. На когда перенести напоминание?'
+        : `✓ ${result.linked ? 'Напоминание привязано к существующей записи' : 'Напомню'} ${formatReminder(result.dueAt, result.timeZone)}
 ${result.title}`;
     if (draft.messageId != null && ctx.chat) {
       try {
@@ -162,7 +164,7 @@ ${result.title}`;
     }
     keyboard.text('Отмена', `${callback}:c`);
     const text = reminder.question
-      ?? `Напомнить ${formatReminder(reminder.draft.dueAt!, reminder.draft.timeZone)}?
+      ?? `${draft.state.targetEntry ? 'Поставить напоминание для существующей записи' : 'Напомнить'} ${formatReminder(reminder.draft.dueAt!, reminder.draft.timeZone)}?
 ${reminder.draft.title}`;
     const message = await ctx.reply(text, { reply_markup: keyboard });
     if (!drafts.attach(owner, draft.revision, message.message_id)) {
@@ -174,7 +176,9 @@ ${reminder.draft.title}`;
     const draft = drafts.begin(owner, text, previous, now);
     const existing = previous?.state.reminder?.draft;
     draft.state.source = previous?.state.source;
-    draft.state.reminder = planReminder(input, now, existing?.timeZone ?? reminderTimeZone, existing);
+    draft.state.targetEntry = previous?.state.targetEntry;
+    draft.state.reminder = planReminder(input, now, existing?.timeZone ?? reminderTimeZone, existing,
+      { scheduleOnly: Boolean(previous?.state.targetEntry) });
     drafts.update(owner, draft.revision, draft.state);
     return draft;
   }
@@ -186,10 +190,12 @@ ${reminder.draft.title}`;
     const candidates = requestedManagement || draft.state.replyContext ? agentCandidates(db, owner) : [];
     // Replying to an older entry must work even if it is no longer among
     // the latest 40 shown to Gemini.
+    const search = findSearchReference(db, owner, ctx.chat!.id, draft.state.replyTelegramMessageId);
     if (draft.state.replyContext) {
       const direct = resolveReminderReference(db, owner, ctx.chat!.id,
         draft.state.replyTelegramMessageId, draft.state.replyContext);
-      const references = findReferencedEntries(db, owner, draft.state.replyContext);
+      const references = search ? (search.id === null ? [] : [search])
+        : findReferencedEntries(db, owner, draft.state.replyContext);
       if (direct.kind !== 'match' && references.length > 1 && requestedManagement && !draft.state.targetReminderVersions) {
         drafts.remove(owner, draft.revision);
         await ctx.reply('Нашёл несколько записей с таким названием. Уточни, какую именно изменить.');
@@ -211,7 +217,7 @@ ${reminder.draft.title}`;
     const planned = state.turns.at(-1)?.decision;
     if (planned?.action === 'update_entry') {
       const target = candidates.find((c) => c.id === planned.entryId);
-      if (!target || (!planned.status && planned.category === undefined)) {
+      if (!target || (search && target.id !== search.id) || (!planned.status && planned.category === undefined)) {
         state.turns[state.turns.length - 1].decision = { action: 'reply', text: 'Не смог однозначно выбрать запись. Уточни название или найди её в приложении.' };
       } else {
         state.targetVersion = target.updated_at;
@@ -221,6 +227,7 @@ ${reminder.draft.title}`;
       const versions: Record<string, string> = {};
       let invalid = false;
       for (const step of planned.steps) {
+        if (search && 'entryId' in step && step.entryId !== search.id) invalid = true;
         if (step.tool === 'update_entry') {
           const target = candidates.find((c) => c.id === step.entryId);
           if (!target || (!step.status && step.category === undefined)) invalid = true;
@@ -239,6 +246,69 @@ ${reminder.draft.title}`;
       state.expiresAt = Date.now() + AGENT_CONFIRM_TTL_MS;
     }
     const decision = state.turns.at(-1)?.decision;
+    // The model can classify a contextual command as a reminder even when its
+    // wording does not match reminderRequest(). Bind it to the referenced
+    // saved entry before presenting any confirmation button.
+    if (state.reminder && !state.targetEntry && draft.state.replyContext) {
+      const context = draft.state.replyContext;
+      const ref = resolveReminderReference(db, owner, ctx.chat!.id,
+        draft.state.replyTelegramMessageId, context);
+      const matches = search ? (search.id === null ? [] : [search])
+        : ref.kind === 'match'
+          ? db.prepare(`SELECT id, title, updated_at, status FROM entries WHERE owner_id = ? AND id = ?`)
+            .all(owner, ref.reminder.entryId) as { id: string; title: string; updated_at: string; status: string }[]
+          : findReferencedEntries(db, owner, context);
+      if (matches.length !== 1) {
+        drafts.remove(owner, draft.revision);
+        await ctx.reply(matches.length ? 'Нашёл несколько похожих записей. Уточни конкретную карточку.'
+          : 'Не нашёл исходную запись. Уточни её название — новую карточку не создаю.');
+        return;
+      }
+      if (!['inbox', 'active'].includes(matches[0].status)) {
+        drafts.remove(owner, draft.revision);
+        await ctx.reply('Задача уже завершена или архивирована. Напоминание не создано.');
+        return;
+      }
+      const attached = db.prepare(`SELECT due_at AS dueAt, status FROM reminders WHERE owner_id = ? AND entry_id = ?`)
+        .get(owner, matches[0].id) as { dueAt: number; status: string } | undefined;
+      if (attached?.status === 'sending') {
+        drafts.remove(owner, draft.revision);
+        await ctx.reply('Напоминание уже отправляется. Повтори запрос после доставки.');
+        return;
+      }
+      state.replyContext = context;
+      state.targetEntry = { id: matches[0].id, updatedAt: matches[0].updated_at, reminder: attached };
+      state.reminder.draft.title = matches[0].title;
+    }
+    // Without Telegram reply context, reuse an existing entry only if the
+    // normalized reminder title matches one and only one unfinished entry.
+    // Similar but non-identical names must never be merged by a guess.
+    if (state.reminder && !state.targetEntry && !draft.state.replyContext) {
+      const matches = findReferencedEntries(db, owner, state.reminder.draft.title)
+        .filter((entry) => ['inbox', 'active'].includes(entry.status));
+      if (matches.length > 1) {
+        drafts.remove(owner, draft.revision);
+        await ctx.reply('Есть несколько задач с таким названием. Уточни конкретную запись, чтобы не создать дубль.');
+        return;
+      }
+      if (matches.length === 1) {
+        const reminder = db.prepare(`SELECT due_at AS dueAt, status FROM reminders WHERE owner_id = ? AND entry_id = ?`)
+          .get(owner, matches[0].id) as { dueAt: number; status: string } | undefined;
+        if (reminder?.status === 'sending') {
+          drafts.remove(owner, draft.revision);
+          await ctx.reply('У этой задачи напоминание уже отправляется. Повтори запрос после доставки.');
+          return;
+        }
+        state.targetEntry = { id: matches[0].id, updatedAt: matches[0].updated_at, reminder };
+        state.reminder.draft.title = matches[0].title;
+      }
+    }
+    if (!state.reminder && /(?:напоминан|напомни)/iu.test(draft.state.turns.at(-1)?.text ?? '')
+      && /(?:для\s+(?:этой|этого|той|того)\s+(?:записи|задачи)|к\s+(?:этой|той)\s+(?:записи|задаче))/iu.test(draft.state.turns.at(-1)?.text ?? '')) {
+      drafts.remove(owner, draft.revision);
+      await ctx.reply('Не смог привязать напоминание к существующей записи. Уточни карточку — новую не создаю.');
+      return;
+    }
     if (!decision || !drafts.update(owner, draft.revision, state)) return;
     if (state.reminder) {
       await showReminderDraft(ctx, owner, { ...draft, state });
@@ -254,6 +324,7 @@ ${reminder.draft.title}`;
 
     const keyboard = new InlineKeyboard();
     let text: string;
+    let searchEntryId: string | null | undefined;
     if (decision.action === 'draft') {
       const { title, kind, project } = decision.classification;
       const existing = project && findCategory(db, owner, project)?.name;
@@ -302,8 +373,18 @@ ${reminder.draft.title}`;
       keyboard.text('✓ Применить план', `draft:${draft.revision}:s`);
     } else if (decision.action === 'find_entries') {
       const found = findEntries(db, owner, decision.query);
+      searchEntryId = found.length === 1 ? found[0].id : null;
       text = found.length ? `Найдено записей: ${found.length}\n${found.map((entry) => `• ${entry.title} — ${entry.category ?? 'Без категории'} (${statusLabels[entry.status] ?? entry.status})`).join('\n')}` : 'Совпадений нет. Попробуй другое название.';
-      drafts.remove(owner, draft.revision);
+      if (found.length === 1) {
+        state.contextOnly = true;
+        state.replyContext = `${found[0].title} — ${found[0].category ?? 'Без категории'}`;
+        drafts.update(owner, draft.revision, state);
+      } else {
+        drafts.remove(owner, draft.revision);
+        for (const [index, entry] of found.entries()) {
+          keyboard.text(`Выбрать ${index + 1}. ${entry.title.slice(0, 40)}`, `search-entry:${entry.id}`).row();
+        }
+      }
     } else if (decision.action === 'clarify') {
       text = decision.question;
       for (const [i, choice] of decision.choices.entries()) keyboard.text(choice, `draft:${draft.revision}:${i}`).row();
@@ -317,8 +398,11 @@ ${reminder.draft.title}`;
     }
     const hasKeyboard = keyboard.inline_keyboard.some((row) => row.length);
     const message = await ctx.reply(text, hasKeyboard ? { reply_markup: keyboard } : undefined);
+    if (searchEntryId !== undefined) {
+      saveSearchReference(db, owner, ctx.chat!.id, message.message_id, searchEntryId);
+    }
     logConversation(db, owner, 'assistant', text);
-    if (!drafts.attach(owner, draft.revision, message.message_id) && hasKeyboard) {
+    if (searchEntryId !== null && !drafts.attach(owner, draft.revision, message.message_id) && hasKeyboard) {
       await clearKeyboard(ctx, message.message_id);
     }
   }
@@ -344,8 +428,47 @@ ${reminder.draft.title}`;
       ? previousDecision.steps.find((step) => step.tool === 'reschedule_reminder') : undefined;
     const referenceText = replyContext ?? ((previous?.state.contextOnly || priorReschedule)
       ? previous?.state.replyContext : undefined);
-    const referenceId = replyingTo ?? (priorReschedule ? previous?.state.replyTelegramMessageId : undefined);
+    const referenceId = replyingTo ?? (priorReschedule ? previous?.state.replyTelegramMessageId
+      : previous?.state.contextOnly && referenceText ? previous.messageId ?? undefined : undefined);
+    const search = findSearchReference(db, owner, chatId, referenceId);
     const simpleControl = /^(?:да|подтверждаю|сохрани|запиши|нет|отмена|отмени)$/iu.test(text.trim());
+    const reminderForEntry = /(?:напоминан|напомни|напоминай)/iu.test(text)
+      && Boolean(referenceText || /(?:для|к)\s+(?:этой|этого|той|того)\s+(?:записи|задачи|задаче)/iu.test(text));
+    if (search?.id === null && !simpleControl && (reminderForEntry || isRescheduleRequest(text))) {
+      return { action: 'context-error', message: 'В этом сообщении нет одной доступной записи. Выбери конкретную карточку под результатами или уточни поиск.' } as const;
+    }
+    if (reminderForEntry && !isRescheduleRequest(text) && !simpleControl) {
+      if (!referenceText) return { action: 'context-error', message: 'Не знаю, к какой записи привязать напоминание. Найди её в боте и ответь на результат или перешли запись.' } as const;
+      const linkedReminder = resolveReminderReference(db, owner, chatId, referenceId, referenceText);
+      const matches = search ? (search.id === null ? [] : [search])
+        : linkedReminder.kind === 'match'
+          ? db.prepare(`SELECT id, title, updated_at, status FROM entries WHERE owner_id = ? AND id = ?`)
+            .all(owner, linkedReminder.reminder.entryId) as { id: string; title: string; updated_at: string; status: string }[]
+          : findReferencedEntries(db, owner, referenceText);
+      if (matches.length !== 1) return { action: 'context-error', message: matches.length
+        ? 'Нашёл несколько записей. Ответь на сообщение с одной конкретной записью.'
+        : 'Не нашёл исходную запись. Уточни её название — новую карточку не создаю.' } as const;
+      const target = matches[0];
+      if (!['inbox', 'active'].includes(target.status ?? 'inbox'))
+        return { action: 'context-error', message: 'Задача уже завершена или архивирована. Напоминание не создано.' } as const;
+      const current = db.prepare(`SELECT due_at AS dueAt, status FROM reminders WHERE owner_id = ? AND entry_id = ?`)
+        .get(owner, target.id) as { dueAt: number; status: string } | undefined;
+      if (current?.status === 'sending') return { action: 'context-error', message: 'Напоминание уже отправляется. Повтори запрос после доставки.' } as const;
+      const draft = drafts.begin(owner, text, undefined, now);
+      draft.state.source = 'rules';
+      draft.state.replyContext = referenceText;
+      draft.state.replyTelegramMessageId = referenceId;
+      draft.state.targetEntry = { id: target.id, updatedAt: target.updated_at, reminder: current };
+      const parsed = text.replace(/^.*?(?:напоминан(?:ие|ия|ию|ий|ия)?|напомни|напоминай)\s*/iu, '').trim()
+        .replace(/(?:^|\s)на\s+(\d{1,2})\s*$/iu, (found, hour: string) => {
+          const value = Number(hour);
+          return value <= 23 ? ` в ${String(value).padStart(2, '0')}:00` : found;
+        });
+      draft.state.reminder = planReminder(parsed || text, now, reminderTimeZone,
+        { title: target.title, timeZone: reminderTimeZone }, { scheduleOnly: true });
+      drafts.update(owner, draft.revision, draft.state);
+      return { action: 'reminder', previous, draft } as const;
+    }
     if (referenceText && !simpleControl && (isRescheduleRequest(text) || Boolean(priorReschedule))) {
       const reference = resolveReminderReference(db, owner, chatId, referenceId, referenceText);
       if (reference.kind !== 'match') {
@@ -383,6 +506,7 @@ ${reminder.draft.title}`;
       }
       const draft = drafts.begin(owner, text, undefined, now);
       draft.state.replyContext = referenceText;
+      draft.state.replyTelegramMessageId = referenceId;
       drafts.update(owner, draft.revision, draft.state);
       return { action: 'plan', previous, draft } as const;
     }
@@ -419,9 +543,32 @@ ${reminder.draft.title}`;
       if (previous) drafts.remove(owner, previous.revision);
       return { action: 'cancel', previous } as const;
     }
+    if (!referenceText && /(?:напоминан|напомни)/iu.test(text)
+      && /(?:для|к)\s+(?:(?:этой|этого|той|того)\s+)?(?:записи|задачи|задаче)/iu.test(text)) {
+      return { action: 'context-error', message: 'Не знаю, к какой записи привязать напоминание. Найди карточку и ответь на сообщение с ней.' } as const;
+    }
     const request = directSave(text) ? undefined : reminderRequest(text);
     if (request !== undefined) {
-      return { action: 'reminder', previous, draft: beginReminder(owner, text, undefined, request, now) } as const;
+      const parsed = planReminder(request, now, reminderTimeZone);
+      const matches = parsed.draft.title
+        ? findReferencedEntries(db, owner, parsed.draft.title).filter((entry) => ['inbox', 'active'].includes(entry.status))
+        : [];
+      if (matches.length > 1) {
+        return { action: 'context-error', message: 'Нашёл несколько существующих записей с таким названием. Уточни нужную, чтобы не создать дубль.' } as const;
+      }
+      const existing = matches.length === 1
+        ? db.prepare(`SELECT due_at AS dueAt, status FROM reminders WHERE owner_id = ? AND entry_id = ?`)
+          .get(owner, matches[0].id) as { dueAt: number; status: string } | undefined
+        : undefined;
+      if (existing?.status === 'sending') return { action: 'context-error', message: 'Напоминание уже отправляется. Повтори запрос после доставки.' } as const;
+      const draft = beginReminder(owner, text, undefined, request, now);
+      if (matches.length === 1) {
+        draft.state.targetEntry = { id: matches[0].id, updatedAt: matches[0].updated_at, reminder: existing };
+        draft.state.reminder = planReminder(request, now, reminderTimeZone,
+          { title: matches[0].title, timeZone: reminderTimeZone }, { scheduleOnly: true });
+        drafts.update(owner, draft.revision, draft.state);
+      }
+      return { action: 'reminder', previous, draft } as const;
     }
     if (previous?.state.reminder && !directSave(text)) {
       return { action: 'reminder', previous, draft: beginReminder(owner, text, previous, text, now) } as const;
@@ -482,6 +629,23 @@ ${reminder.draft.title}`;
       const choice = decision?.action === 'clarify' ? decision.choices[Number(button)] : undefined;
       if (choice) return { action: 'plan', previous, draft: drafts.begin(owner, choice, previous) } as const;
     }
+  });
+
+  bot.callbackQuery(/^search-entry:([0-9a-f-]{36})$/u, async (ctx) => {
+    const owner = String(ctx.from.id);
+    const chatId = ctx.chat!.id;
+    const source = findSearchReference(db, owner, chatId, ctx.callbackQuery.message?.message_id);
+    const entry = source?.id === null
+      ? db.prepare('SELECT id, title FROM entries WHERE id = ? AND owner_id = ?')
+        .get(ctx.match[1], owner) as { id: string; title: string } | undefined
+      : undefined;
+    if (!entry) {
+      await ctx.answerCallbackQuery({ text: 'Запись больше недоступна.' });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    const message = await ctx.reply(`Выбрана запись «${entry.title}». Ответь на это сообщение, чтобы поставить напоминание.`);
+    saveSearchReference(db, owner, chatId, message.message_id, entry.id);
   });
 
   bot.callbackQuery(/^draft:([0-9a-f-]{36}):(s|c|[0-2])$/u, async (ctx) => {

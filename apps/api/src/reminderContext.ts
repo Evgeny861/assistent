@@ -23,6 +23,20 @@ function quoteLines(text: string) {
   return text.split(/\r?\n/u).map((line) => canonical(line.replace(/^\s*🔔\s*/u, ''))).filter(Boolean);
 }
 
+export function saveSearchReference(db: Database, owner: string, chatId: number, messageId: number, entryId: string | null) {
+  db.prepare(`INSERT INTO telegram_search_results (owner_id, chat_id, message_id, entry_id)
+    VALUES (?, ?, ?, (SELECT id FROM entries WHERE id = ? AND owner_id = ?))`)
+    .run(owner, chatId, messageId, entryId, owner);
+}
+
+export function findSearchReference(db: Database, owner: string, chatId: number, messageId?: number) {
+  if (messageId === undefined) return undefined;
+  return db.prepare(`SELECT e.id, e.title, e.status, NULLIF(e.project, 'Inbox') AS category, e.updated_at
+    FROM telegram_search_results s LEFT JOIN entries e ON e.id = s.entry_id AND e.owner_id = s.owner_id
+    WHERE s.owner_id = ? AND s.chat_id = ? AND s.message_id = ?`).get(owner, chatId, messageId) as
+      { id: string; title: string; status: string; category: string | null; updated_at: string } | { id: null } | undefined;
+}
+
 export function findReferencedEntries(db: Database, owner: string, quotedText: string) {
   const lines = quoteLines(quotedText);
   if (!lines.length) return [];
@@ -32,7 +46,12 @@ export function findReferencedEntries(db: Database, owner: string, quotedText: s
       { id: string; title: string; originalText: string; status: string; category: string | null; updated_at: string }[];
   return entries.filter((entry) => [entry.title, entry.originalText].some((value) => {
     const label = canonical(value);
-    return label.length >= 8 && lines.includes(label);
+    // Telegram search messages contain "• Title — Category (Status)". Match
+    // the whole displayed label, not a title substring: same-title records
+    // in different categories must not be silently mixed up.
+    const displayed = canonical(`${entry.title} — ${entry.category ?? 'Без категории'}`);
+    return label.length >= 8 && lines.some((line) =>
+      line === label || line === displayed || line.startsWith(displayed + ' '));
   })).slice(0, 3);
 }
 
@@ -47,19 +66,21 @@ export function resolveReminderReference(
       r.telegram_message_id AS telegramMessageId
     FROM reminders r JOIN entries e ON e.id = r.entry_id AND e.owner_id = r.owner_id
     WHERE r.owner_id = ? AND r.chat_id = ?`).all(owner, chatId) as ReferencedReminder[];
+  const search = findSearchReference(db, owner, chatId, messageId);
+  if (search) {
+    const reminder = rows.find((row) => row.entryId === search.id);
+    return reminder ? { kind: 'match', reminder } : { kind: 'none' };
+  }
   if (messageId != null) {
     const found = rows.filter((row) => row.telegramMessageId === messageId);
     if (found.length === 1) return { kind: 'match', reminder: found[0] };
     if (found.length > 1) return { kind: 'ambiguous' };
   }
   if (!quotedText?.trim()) return { kind: 'none' };
-  const lines = quoteLines(quotedText);
-  const found = rows.filter((row) => [row.title, row.originalText].some((value) => {
-    const label = canonical(value);
-    return label.length >= 8 && lines.includes(label);
-  }));
-  if (found.length === 1) return { kind: 'match', reminder: found[0] };
-  return { kind: found.length > 1 ? 'ambiguous' : 'none' };
+  const references = findReferencedEntries(db, owner, quotedText);
+  if (references.length > 1) return { kind: 'ambiguous' };
+  const linked = rows.find((row) => row.entryId === references[0]?.id);
+  return linked ? { kind: 'match', reminder: linked } : { kind: 'none' };
 }
 
 export function isRescheduleRequest(text: string) {

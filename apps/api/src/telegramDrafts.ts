@@ -86,13 +86,39 @@ export function telegramDrafts(db: Database) {
     if (draft?.revision !== revision || !reminder || reminder.question || !reminder.draft.dueAt) return;
     const { dueAt, timeZone, title } = reminder.draft;
     if (dueAt <= Date.now()) return { expired: true } as const;
+    const target = draft.state.targetEntry;
+    if (target) {
+      const entry = db.prepare(`SELECT id, title, status, updated_at FROM entries
+        WHERE id = ? AND owner_id = ?`).get(target.id, owner) as
+        { id: string; title: string; status: string; updated_at: string } | undefined;
+      if (!entry || entry.updated_at !== target.updatedAt || !['inbox', 'active'].includes(entry.status)) {
+        remove.run(owner, revision);
+        return { stale: true } as const;
+      }
+      if (target.reminder) {
+        const updated = db.prepare(`UPDATE reminders SET status = 'pending', due_at = ?, time_zone = ?,
+            next_attempt_at = ?, lease_until = NULL, attempts = 0, telegram_message_id = NULL
+          WHERE entry_id = ? AND owner_id = ? AND chat_id = ? AND due_at = ? AND status = ?
+            AND status IN ('pending', 'sent', 'failed', 'cancelled')`)
+          .run(dueAt, timeZone, dueAt, target.id, owner, chatId, target.reminder.dueAt, target.reminder.status);
+        if (!updated.changes) { remove.run(owner, revision); return { stale: true } as const; }
+      } else {
+        const inserted = db.prepare(`INSERT OR IGNORE INTO reminders
+          (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at)
+          VALUES (?, ?, ?, ?, ?, ?)`)
+          .run(target.id, owner, chatId, dueAt, timeZone, dueAt);
+        if (!inserted.changes) { remove.run(owner, revision); return { stale: true } as const; }
+      }
+      remove.run(owner, revision);
+      return { expired: false, linked: true, title: entry.title, dueAt, timeZone } as const;
+    }
     const entry = addEntry(owner, draft.state.originalText, db, {
       classification: { title, kind: 'task', tags: [], confidence: 1 },
       source: draft.state.source ?? 'rules',
     });
     schedule.run(entry.id, owner, chatId, dueAt, timeZone, dueAt);
     remove.run(owner, revision);
-    return { expired: false, title, dueAt, timeZone } as const;
+    return { expired: false, linked: false, title, dueAt, timeZone } as const;
   });
 
   return {

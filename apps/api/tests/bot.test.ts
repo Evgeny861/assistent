@@ -138,6 +138,10 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
           ? { action: 'create_category', name: 'Аниме' }
           : latest === 'Покажи подарки на Новый год'
             ? { action: 'find_entries', query: 'Подарки на Новый год' }
+            : latest === 'Найди задачу проверить фильтр под мойкой'
+              ? { action: 'find_entries', query: 'Проверить фильтр под мойкой' }
+              : latest === 'Найди задачу про гейзер'
+                ? { action: 'find_entries', query: 'обслуживание гейзера на даче' }
             : latest === 'Отметь подарок папе готовым'
               ? { action: 'update_entry', entryId: data.candidates.find((e: { title: string }) => e.title === nextGift)?.id,
                 status: 'done' }
@@ -195,7 +199,8 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
 
   const errors: unknown[] = [];
   const log = { info: () => {}, warn: () => {}, error: (error: unknown) => errors.push(error) };
-  const bot = startTelegramBot({ token: BOT_TOKEN, db, log, apiBaseURL: `http://127.0.0.1:${mockPort}` });
+  const startBot = () => startTelegramBot({ token: BOT_TOKEN, db, log, apiBaseURL: `http://127.0.0.1:${mockPort}` });
+  let bot = startBot();
   let worker: ReturnType<typeof startReminderDelivery> | undefined;
   t.after(async () => {
     await worker?.stop();
@@ -206,7 +211,10 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   });
 
   const entries = () => db.prepare('SELECT original_text, title, kind, project, ai_state, classification_source FROM entries ORDER BY rowid').all();
-  const draftMessages = () => calls.filter((call) => call.method === 'sendMessage' && call.reply_markup?.inline_keyboard[0]?.[0]?.callback_data);
+  const draftMessages = () => calls.filter((call) => {
+    const callback = call.reply_markup?.inline_keyboard[0]?.[0]?.callback_data;
+    return call.method === 'sendMessage' && callback && !callback.startsWith('search-entry:');
+  });
   const menu = (message: TelegramRequest) => message.reply_markup!.inline_keyboard.flat();
   const cleared = (id: number) => calls.some((call) => call.method === 'editMessageReplyMarkup'
     && call.message_id === id && call.reply_markup?.inline_keyboard.length === 0);
@@ -544,6 +552,141 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   queue.push(ambiguous);
   await waitFor(() => calls.some((call) => call.text?.includes('Нашёл несколько похожих напоминаний')),
     'ambiguous textual references ask rather than guess');
+
+  // Regression: "set a reminder for THIS saved record" must not create a
+  // second card with the user's instruction as its original_text.
+  const { ensureCategory } = await import('../src/categories.js');
+  const { addEntry } = await import('../src/db.js');
+  ensureCategory(db, '111', 'Дом');
+  const saved = addEntry('111', 'Проверить фильтр под мойкой', db, { classification: {
+    title: 'Проверить фильтр под мойкой', kind: 'task', project: 'Дом', tags: [], confidence: 1,
+  }, source: 'rules' });
+  const beforeLinkCount = entries().length;
+  const quotedSearch = privateText(124, 111, 'Поставь для этой записи напоминание на среду на 11', 90007);
+  (quotedSearch.message as Record<string, unknown>).reply_to_message = {
+    ...botMessage(90007, 111), text: 'Найдено записей: 1\n• Проверить фильтр под мойкой — Дом (Входящие)',
+  };
+  const savedDraftIndex = draftMessages().length;
+  queue.push(quotedSearch);
+  const linkedDraft = await nextDraft(savedDraftIndex);
+  assert.match(linkedDraft.text!, /для существующей записи/u);
+  assert.match(linkedDraft.text!, /в 11:00 \(МСК\)/u);
+  assert.equal(entries().length, beforeLinkCount, 'a reminder preview does not insert a task');
+  queue.push(press(125, 111, linkedDraft.message_id, menu(linkedDraft)[0].callback_data));
+  await waitFor(() => Boolean(db.prepare('SELECT entry_id FROM reminders WHERE entry_id = ?').get(saved.id)),
+    'approval binds the reminder to the original entry');
+  assert.equal(entries().length, beforeLinkCount, 'no duplicated entry after approval');
+  assert.equal((db.prepare('SELECT project FROM entries WHERE id = ?').get(saved.id) as { project: string }).project, 'Дом');
+  const firstDue = (db.prepare('SELECT due_at AS dueAt FROM reminders WHERE entry_id = ?').get(saved.id) as { dueAt: number }).dueAt;
+
+  // Repeating the instruction updates the same reminder, rather than adding a
+  // new entry or a new reminder. Query result context also survives one turn.
+  queue.push(privateText(126, 111, 'Найди задачу проверить фильтр под мойкой'));
+  await waitFor(() => calls.some((call) => call.method === 'sendMessage' &&
+    call.text?.includes('• Проверить фильтр под мойкой — Дом')), 'found item is shown to the user');
+  const fromSearchIndex = draftMessages().length;
+  queue.push(privateText(127, 111, 'Поставь для этой записи напоминание на четверг в 12:00'));
+  const fromSearch = await nextDraft(fromSearchIndex);
+  assert.match(fromSearch.text!, /для существующей записи/u);
+  queue.push(press(128, 111, fromSearch.message_id, menu(fromSearch)[0].callback_data));
+  await waitFor(() => (db.prepare('SELECT due_at AS dueAt FROM reminders WHERE entry_id = ?').get(saved.id) as { dueAt: number }).dueAt !== firstDue,
+    'same reminder rescheduled after confirmation');
+  assert.equal(entries().length, beforeLinkCount);
+  assert.equal((db.prepare('SELECT COUNT(*) AS c FROM reminders WHERE entry_id = ?').get(saved.id) as { c: number }).c, 1);
+
+  // No reference means fail closed: never create a bogus note from "for this".
+  queue.push(privateText(129, 111, 'Поставь для этой записи напоминание на завтра в 11:00'));
+  await waitFor(() => calls.some((call) => call.method === 'sendMessage' &&
+    call.text?.includes('Не знаю, к какой записи привязать')), 'missing reference is rejected');
+  assert.equal(entries().length, beforeLinkCount);
+
+  // A duplicate with the same title but no category must never be selected
+  // arbitrarily from a quoted title. This protects pre-existing bad data.
+  const oldDuplicate = addEntry('111', 'старая команда про фильтр', db, { classification: {
+    title: saved.title, kind: 'task', tags: [], confidence: 1,
+  }, source: 'rules' });
+  const countWithDuplicate = entries().length;
+  const ambiguousLink = privateText(130, 111, 'Поставь для этой записи напоминание на пятницу в 12:00', 90008);
+  (ambiguousLink.message as Record<string, unknown>).reply_to_message = {
+    ...botMessage(90008, 111), text: saved.title,
+  };
+  queue.push(ambiguousLink);
+  await waitFor(() => calls.some((call) => call.text?.includes('Нашёл несколько записей')),
+    'same-title context must be clarified');
+  assert.equal(entries().length, countWithDuplicate);
+  assert.equal(db.prepare('SELECT 1 FROM reminders WHERE entry_id = ?').get(oldDuplicate.id), undefined);
+
+  // A new, unquoted reminder request also reuses an exact existing title.
+  const directSaved = addEntry('111', 'Открыть окно на кухне', db, { classification: {
+    title: 'Открыть окно на кухне', kind: 'task', project: 'Дом', tags: [], confidence: 1,
+  }, source: 'rules' });
+  const exactCount = entries().length;
+  const exactIndex = draftMessages().length;
+  queue.push(privateText(131, 111, 'Напомни завтра в 14:00 открыть окно на кухне'));
+  const exactDraft = await nextDraft(exactIndex);
+  assert.match(exactDraft.text!, /для существующей записи/u);
+  queue.push(press(132, 111, exactDraft.message_id, menu(exactDraft)[0].callback_data));
+  await waitFor(() => Boolean(db.prepare('SELECT 1 FROM reminders WHERE entry_id = ?').get(directSaved.id)),
+    'exact-title reminder is linked, not duplicated');
+  assert.equal(entries().length, exactCount);
+  assert.equal((db.prepare('SELECT project FROM entries WHERE id = ?').get(directSaved.id) as { project: string }).project, 'Дом');
+
+  const title = 'Обслуживание гейзера на даче';
+  const classification = { title, kind: 'task' as const, tags: [], confidence: 1 };
+  const originalGeyser = addEntry('111', title, db, { classification, source: 'rules' });
+  const geyserSearches = () => calls.filter((call) => call.method === 'sendMessage'
+    && call.text?.startsWith('Найдено записей:') && call.text.includes(title));
+  queue.push(privateText(133, 111, 'Найди задачу про гейзер'));
+  await waitFor(() => geyserSearches().length === 1, 'single search result is sent');
+  const [oldSearch] = geyserSearches();
+  assert.match(oldSearch.text!, /Без категории/u);
+  assert.deepEqual(db.prepare('SELECT entry_id FROM telegram_search_results WHERE chat_id = ? AND message_id = ?')
+    .get(111, oldSearch.message_id), { entry_id: originalGeyser.id });
+
+  const home = ensureCategory(db, '111', 'Дом');
+  db.prepare('UPDATE entries SET category_id = ?, project = ?, title = ?, updated_at = ? WHERE id = ?')
+    .run(home.id, home.name, 'Позвонить мастеру по гейзеру', new Date(Date.now() + 1000).toISOString(), originalGeyser.id);
+  const geyserCopy = addEntry('111', 'Вторая карточка', db, { classification, source: 'rules' });
+  const geyserEntryCount = entries().length;
+  await bot.stop();
+  bot = startBot();
+
+  const replyToOldSearch = privateText(134, 111, 'Поставь для этой записи напоминание на среду на 11');
+  (replyToOldSearch.message as Record<string, unknown>).reply_to_message = {
+    ...botMessage(oldSearch.message_id, 111), text: oldSearch.text,
+  };
+  const oldSearchDraftIndex = draftMessages().length;
+  queue.push(replyToOldSearch);
+  const oldSearchDraft = await nextDraft(oldSearchDraftIndex);
+  assert.match(oldSearchDraft.text!, /Позвонить мастеру по гейзеру/u);
+  queue.push(press(135, 111, oldSearchDraft.message_id, menu(oldSearchDraft)[0].callback_data));
+  await waitFor(() => Boolean(db.prepare('SELECT 1 FROM reminders WHERE entry_id = ?').get(originalGeyser.id)),
+    'old search still points to the original entry after restart');
+  assert.equal(db.prepare('SELECT 1 FROM reminders WHERE entry_id = ?').get(geyserCopy.id), undefined);
+  assert.equal(entries().length, geyserEntryCount);
+
+  // Restore the shared title so the next search shows both entries.
+  db.prepare('UPDATE entries SET title = ? WHERE id = ?').run(title, originalGeyser.id);
+  queue.push(privateText(136, 111, 'Найди задачу про гейзер'));
+  await waitFor(() => geyserSearches().length === 2, 'multiple search results are sent');
+  const multiSearch = geyserSearches()[1];
+  assert.match(multiSearch.text!, /Найдено записей: 2/u);
+  const multiReply = privateText(137, 111, 'Поставь для этой записи напоминание на завтра в 12');
+  (multiReply.message as Record<string, unknown>).reply_to_message = {
+    ...botMessage(multiSearch.message_id, 111), text: multiSearch.text,
+  };
+  queue.push(multiReply);
+  await waitFor(() => calls.some((call) => call.text?.includes('Выбери конкретную карточку')), 'multi-result reply asks to narrow results');
+  assert.equal(db.prepare('SELECT 1 FROM reminders WHERE entry_id = ?').get(geyserCopy.id), undefined);
+  assert.equal(entries().length, geyserEntryCount);
+
+  const selectCopy = menu(multiSearch).find((button) => button.callback_data === `search-entry:${geyserCopy.id}`);
+  assert.ok(selectCopy);
+  queue.push(press(138, 111, multiSearch.message_id, selectCopy.callback_data));
+  await waitFor(() => calls.some((call) => call.text?.startsWith('Выбрана запись')), 'specific search result can be selected');
+  const selected = calls.find((call) => call.text?.startsWith('Выбрана запись'))!;
+  assert.deepEqual(db.prepare('SELECT entry_id FROM telegram_search_results WHERE chat_id = ? AND message_id = ?')
+    .get(111, selected.message_id), { entry_id: geyserCopy.id });
 
 });
 

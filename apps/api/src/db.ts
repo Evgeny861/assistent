@@ -165,6 +165,19 @@ const migrations: Migration[] = [
       CREATE INDEX idx_agent_conversation_owner_created ON agent_conversation_log(owner_id, created_at DESC);
     `),
   },
+  {
+    version: 10,
+    up: () => db.exec(`
+      CREATE TABLE telegram_search_results (
+        chat_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        owner_id TEXT NOT NULL,
+        entry_id TEXT REFERENCES entries(id) ON DELETE SET NULL,
+        PRIMARY KEY (chat_id, message_id)
+      );
+      CREATE INDEX idx_telegram_search_results_entry ON telegram_search_results(entry_id);
+    `),
+  },
 ];
 function migrate() {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');

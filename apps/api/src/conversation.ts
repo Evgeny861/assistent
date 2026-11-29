@@ -55,6 +55,9 @@ export type ConversationState = {
   replyTelegramMessageId?: number;
   contextOnly?: boolean;
   targetReminderVersions?: Record<string, { dueAt: number; status: string }>;
+  // Owner-scoped saved entry to which a reminder must be attached. A snapshot
+  // prevents confirming against a different or concurrently changed record.
+  targetEntry?: { id: string; updatedAt: string; reminder?: { dueAt: number; status: string } };
 };
 
 export const directSave = (text: string) => /^(?:запиши(?:те)?|сохрани(?:те)?)(?:[:,]\s*|\s+)\S/iu.test(text);
