@@ -7,12 +7,14 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { db, listEntries, addEntry, closeDb } from './db.js';
+import { categoryById, deleteCategory, ensureCategory, listCategories, renameCategory, validCategoryName } from './categories.js';
 import { isTelegramUserAllowed, resolveOwner } from './auth.js';
 import { getClassifier, KINDS } from './classifier.js';
 import { RateLimiter } from './rateLimit.js';
 import { AiWorker } from './aiWorker.js';
 import { startTelegramBot } from './bot.js';
 import { startReminderDelivery } from './reminders.js';
+import { recentAgentActions } from './agent.js';
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 // Local-only bypass. Hard-disabled when NODE_ENV=production.
@@ -52,7 +54,8 @@ const entryPatchSchema = z.object({
   title: z.string().trim().min(1).max(180).optional(),
   kind: z.enum(KINDS).optional(),
   // Manual project edit: user-controlled, max 100 chars. Classifier projects are separately constrained.
-  project: z.string().trim().min(1).max(100).optional(),
+  project: z.string().trim().min(1).max(100).optional(), // legacy client compatibility
+  category_id: z.string().uuid().nullable().optional(),
   status: z.enum(['inbox', 'active', 'done', 'archived']).optional(),
   tags: z.array(z.string().trim().min(1).max(30)).max(8).optional(),
 }).strict();
@@ -95,7 +98,42 @@ app.get('/api/entries', async (req) =>
 // One-click user data backup: all entries of the owner as JSON.
 app.get('/api/entries/export', async (req) => {
   const owner = (req as typeof req & { ownerId: string }).ownerId;
-  return { app: 'ideaflow', version: 1, exported_at: new Date().toISOString(), owner_id: owner, entries: listEntries(owner).map((e) => ({ ...e, tags: JSON.parse(e.tags) })) };
+  return { app: 'ideaflow', version: 2, categories: listCategories(db, owner), exported_at: new Date().toISOString(), owner_id: owner, entries: listEntries(owner).map((e) => ({ ...e, tags: JSON.parse(e.tags) })) };
+});
+
+// Categories are independent of kind and status and are scoped to the owner.
+app.get('/api/agent/activity', async (req) =>
+  recentAgentActions(db, (req as typeof req & { ownerId: string }).ownerId));
+
+app.get('/api/categories', async (req) =>
+  listCategories(db, (req as typeof req & { ownerId: string }).ownerId));
+
+app.post('/api/categories', async (req, reply) => {
+  const body = z.object({ name: z.string().trim().min(1).max(100) }).strict().safeParse(req.body);
+  if (!body.success || !validCategoryName(body.data.name)) return reply.code(400).send({ error: 'Некорректное название категории' });
+  const owner = (req as typeof req & { ownerId: string }).ownerId;
+  const row = db.transaction(() => ensureCategory(db, owner, body.data.name))();
+  return { ...row, entry_count: listCategories(db, owner).find((c) => c.id === row.id)?.entry_count ?? 0 };
+});
+
+app.patch('/api/categories/:id', async (req, reply) => {
+  const params = z.object({ id: z.string().uuid() }).safeParse(req.params);
+  const body = z.object({ name: z.string().trim().min(1).max(100) }).strict().safeParse(req.body);
+  if (!params.success || !body.success || !validCategoryName(body.data.name)) return reply.code(400).send({ error: 'Некорректные данные' });
+  const owner = (req as typeof req & { ownerId: string }).ownerId;
+  const outcome = db.transaction(() => renameCategory(db, owner, params.data.id, body.data.name))();
+  if (outcome === 'not_found') return reply.code(404).send({ error: 'Категория не найдена' });
+  if (outcome === 'duplicate') return reply.code(409).send({ error: 'Такая категория уже есть' });
+  return { ok: true };
+});
+
+app.delete('/api/categories/:id', async (req, reply) => {
+  const params = z.object({ id: z.string().uuid() }).safeParse(req.params);
+  if (!params.success) return reply.code(400).send({ error: 'Некорректный id' });
+  const owner = (req as typeof req & { ownerId: string }).ownerId;
+  const deleted = db.transaction(() => deleteCategory(db, owner, params.data.id))();
+  if (!deleted) return reply.code(404).send({ error: 'Категория не найдена' });
+  return { deleted: true };
 });
 
 app.post('/api/entries', async (req, reply) => {
@@ -115,15 +153,34 @@ app.patch('/api/entries/:id', async (req, reply) => {
   const owner = (req as typeof req & { ownerId: string }).ownerId;
   const old = db.prepare('SELECT id, tags FROM entries WHERE id = ? AND owner_id = ?').get(params.data.id, owner);
   if (!old) return reply.code(404).send({ error: 'Не найдено' });
-  const fields = Object.entries(body.data);
-  if (fields.length) {
+  const patch = { ...body.data } as Record<string, unknown>;
+  if (Object.hasOwn(patch, 'category_id') && Object.hasOwn(patch, 'project'))
+    return reply.code(400).send({ error: 'Укажи категорию одним способом' });
+  if (Object.hasOwn(patch, 'category_id')) {
+    const id = patch.category_id;
+    const category = typeof id === 'string' ? categoryById(db, owner, id) : undefined;
+    if (id !== null && !category) return reply.code(404).send({ error: 'Категория не найдена' });
+    patch.project = category?.name ?? 'Inbox';
+  } else if (typeof patch.project === 'string') {
+    // Old clients can still manually create categories through the project field.
+    if (patch.project !== 'Inbox' && !validCategoryName(patch.project))
+      return reply.code(400).send({ error: 'Некорректная категория' });
+  }
+  db.transaction(() => {
+    if (typeof body.data.project === 'string') {
+      const category = body.data.project === 'Inbox' ? undefined : ensureCategory(db, owner, body.data.project);
+      patch.category_id = category?.id ?? null;
+      patch.project = category?.name ?? 'Inbox';
+    }
+    const fields = Object.entries(patch);
+    if (!fields.length) return;
     const sql = fields.map(([k]) => `${k} = ?`).join(', ');
     const values = fields.map(([k, v]) => (k === 'tags' ? JSON.stringify(v as string[]) : v));
     const manualFields = Object.fromEntries(fields.filter(([key]) => key !== 'status').map(([key]) => [key, true]));
     db.prepare(`UPDATE entries SET ${sql}, manual_fields = json_patch(manual_fields, ?), updated_at = ?
       WHERE id = ? AND owner_id = ?`)
       .run(...values, JSON.stringify(manualFields), new Date().toISOString(), params.data.id, owner);
-  }
+  })();
   return { ok: true };
 });
 

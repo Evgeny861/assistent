@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Classification, Classifier } from './classifier.js';
+import { categoryKey, ensureCategory, validCategoryName } from './categories.js';
 
 const file = process.env.DB_PATH || './data/ideaflow.db';
 mkdirSync(dirname(file), { recursive: true });
@@ -121,6 +122,49 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    // V1: real, owner-scoped categories. Preserve old project labels as data.
+    version: 8,
+    up: () => {
+      db.exec(`
+        CREATE TABLE categories (
+          id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          normalized_name TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(owner_id, normalized_name)
+        );
+        ALTER TABLE entries ADD COLUMN category_id TEXT REFERENCES categories(id) ON DELETE SET NULL;
+        CREATE INDEX idx_entries_owner_category ON entries(owner_id, category_id);
+      `);
+      const previous = db.prepare("SELECT DISTINCT owner_id, project FROM entries WHERE project != 'Inbox'")
+        .all() as { owner_id: string; project: string }[];
+      for (const row of previous) {
+        if (!validCategoryName(row.project)) continue;
+        const category = ensureCategory(db, row.owner_id, row.project);
+        db.prepare('UPDATE entries SET category_id = ?, project = ? WHERE owner_id = ? AND project = ?')
+          .run(category.id, category.name, row.owner_id, row.project);
+      }
+    },
+  },
+  {
+    // Auditable V1 agent actions and durable, owner-scoped dialogue events.
+    version: 9,
+    up: () => db.exec(`
+      CREATE TABLE agent_action_log (
+        id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, revision TEXT NOT NULL,
+        action TEXT NOT NULL, payload TEXT NOT NULL, outcome TEXT NOT NULL,
+        summary TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE INDEX idx_agent_log_owner_created ON agent_action_log(owner_id, created_at DESC);
+      CREATE TABLE agent_conversation_log (
+        id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, direction TEXT NOT NULL,
+        message TEXT NOT NULL, context_message TEXT, created_at TEXT NOT NULL
+      );
+      CREATE INDEX idx_agent_conversation_owner_created ON agent_conversation_log(owner_id, created_at DESC);
+    `),
+  },
 ];
 function migrate() {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
@@ -137,12 +181,12 @@ migrate();
 
 export type Entry = {
   id: string; owner_id: string; original_text: string; title: string;
-  kind: string; project: string; status: string; tags: string;
+  kind: string; project: string; category_id: string | null; status: string; tags: string;
   ai_state: string; classification_source: 'gemini' | 'rules' | null; created_at: string; updated_at: string;
 };
-const INSERT_SQL = `INSERT INTO entries (id,owner_id,original_text,title,kind,project,status,tags,ai_state,classification_source,created_at,updated_at)
-  VALUES (@id,@owner_id,@original_text,@title,@kind,@project,@status,@tags,@ai_state,@classification_source,@created_at,@updated_at)`;
-const SELECT_SQL = `SELECT e.id, e.owner_id, e.original_text, e.title, e.kind, e.project, e.status, e.tags,
+const INSERT_SQL = `INSERT INTO entries (id,owner_id,original_text,title,kind,project,status,tags,ai_state,classification_source,created_at,updated_at,category_id)
+  VALUES (@id,@owner_id,@original_text,@title,@kind,@project,@status,@tags,@ai_state,@classification_source,@created_at,@updated_at,@category_id)`;
+const SELECT_SQL = `SELECT e.id, e.owner_id, e.original_text, e.title, e.kind, e.project, e.category_id, e.status, e.tags,
   e.ai_state, e.classification_source, e.created_at, e.updated_at,
   r.due_at AS reminder_due_at, r.time_zone AS reminder_time_zone, r.status AS reminder_status
   FROM entries e LEFT JOIN reminders r ON r.entry_id = e.id WHERE e.owner_id = ? ORDER BY e.created_at DESC`;
@@ -165,11 +209,18 @@ export function addEntry(
   const entry: Entry = {
     id: randomUUID(), owner_id: owner, original_text: text,
     title: classification?.title ?? text.trim().slice(0, 90),
-    kind: classification?.kind ?? 'note', project: classification?.project ?? 'Inbox',
+    kind: classification?.kind ?? 'note', project: classification?.project ?? 'Inbox', category_id: null,
     status: 'inbox', tags: JSON.stringify(classification?.tags ?? []),
     ai_state: completed ? 'done' : 'pending', classification_source: completed?.source ?? null,
     created_at: now, updated_at: now,
   };
+  // A category may only be created by an explicit user action or by confirming
+  // a Telegram draft. A pending HTTP capture is not permission to create one.
+  if (completed?.classification.project && validCategoryName(completed.classification.project)) {
+    const existing = database.prepare('SELECT id, name FROM categories WHERE owner_id = ? AND normalized_name = ?')
+      .get(owner, categoryKey(completed.classification.project)) as { id: string; name: string } | undefined;
+    if (existing) { entry.category_id = existing.id; entry.project = existing.name; }
+  }
   database.prepare(INSERT_SQL).run(entry);
   return entry;
 }

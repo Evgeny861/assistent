@@ -250,6 +250,45 @@ test('export returns all owner entries as JSON', async (t) => {
   assert.ok(entries.every((e) => e.owner_id === '111'));
 });
 
+test('categories: separate entity, filter data, rename, delete without losing records, owner isolation', async (t) => {
+  const { base, cleanup } = await startServer();
+  t.after(cleanup);
+  const a = { 'x-telegram-init-data': initA() };
+  const b = { 'x-telegram-init-data': initB() };
+  const created = await j('POST', base + '/api/categories', { name: '  Подарки  на Новый год  ' }, a);
+  assert.equal(created.status, 200);
+  assert.equal(created.data.name, 'Подарки на Новый год');
+  const categoryId = created.data.id as string;
+  const duplicate = await j('POST', base + '/api/categories', { name: 'подарки НА новый год' }, a);
+  assert.equal(duplicate.data.id, categoryId, 'normalized names are unique per owner');
+  const entry = await j('POST', base + '/api/entries', { text: 'Маме — подарок на НГ' }, a);
+  const id = entry.data.id as string;
+  assert.equal((await j('PATCH', base + `/api/entries/${id}`, { category_id: categoryId }, a)).status, 200);
+  const list = await j('GET', base + '/api/categories', undefined, a);
+  const category = (list.data as unknown as Array<Record<string, unknown>>)[0];
+  assert.equal(category.entry_count, 1);
+  assert.equal((await j('GET', base + '/api/categories', undefined, b)).data.length, 0);
+  assert.equal((await j('PATCH', base + `/api/entries/${id}`, { category_id: categoryId }, b)).status, 404);
+  const foreignEntry = await j('POST', base + '/api/entries', { text: 'Другая запись' }, b);
+  assert.equal((await j('PATCH', base + `/api/entries/${foreignEntry.data.id}`, { category_id: categoryId }, b)).status, 404);
+  assert.equal((await j('PATCH', base + '/api/categories/' + categoryId, { name: 'Подарки на праздники' }, b)).status, 404);
+  assert.equal((await j('PATCH', base + '/api/categories/' + categoryId, { name: 'Подарки на праздники' }, a)).status, 200);
+  const renamed = await j('GET', base + '/api/entries', undefined, a);
+  assert.equal((renamed.data as unknown as Array<Record<string, unknown>>)[0].project, 'Подарки на праздники');
+  assert.equal((await j('DELETE', base + '/api/categories/' + categoryId, undefined, a)).status, 200);
+  const remaining = await j('GET', base + '/api/entries', undefined, a);
+  assert.equal((remaining.data as unknown as Array<Record<string, unknown>>).length, 1);
+  assert.equal((remaining.data as unknown as Array<Record<string, unknown>>)[0].category_id, null);
+  assert.equal((remaining.data as unknown as Array<Record<string, unknown>>)[0].project, 'Inbox');
+  assert.equal((await j('POST', base + '/api/categories', { name: 'Inbox' }, a)).status, 400);
+  const classic = await j('PATCH', base + `/api/entries/${id}`, { project: 'Аниме' }, a);
+  assert.equal(classic.status, 200, 'legacy project updates create real categories');
+  const categories = await j('GET', base + '/api/categories', undefined, a);
+  assert.deepEqual((categories.data as unknown as Array<{ name: string }>).map((c) => c.name), ['Аниме']);
+  const exported = await j('GET', base + '/api/entries/export', undefined, a);
+  assert.equal((exported.data.categories as unknown as Array<unknown>).length, 1);
+});
+
 test('rate limiting: burst on unused path gets 429', async (t) => {
   const { base, cleanup } = await startServer();
   t.after(cleanup);

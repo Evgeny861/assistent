@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
-import { findProject, getAvailableProjects } from './classifier.js';
+import { findCategory, ensureCategory } from './categories.js';
 import { addEntry } from './db.js';
+import { executePlan, logAgentAction } from './agent.js';
 import type { ConversationState } from './conversation.js';
 
 type DraftRow = { revision: string; message_id: number | null; state: string };
@@ -43,14 +44,33 @@ export function telegramDrafts(db: Database) {
     const decision = getDecision(draft);
     if (decision?.action !== 'draft') return;
     const { project: requested } = decision.classification;
-    const existing = requested && findProject(getAvailableProjects(db, owner), requested);
+    const existing = requested && (requested.trim().toLowerCase() === 'inbox' ? 'Inbox' : findCategory(db, owner, requested)?.name);
     if (requested && !existing && !allowNewCategory) return;
+    const category = requested && existing !== 'Inbox' && requested.trim().toLowerCase() !== 'inbox'
+      ? ensureCategory(db, owner, existing || requested) : undefined;
     const entry = addEntry(owner, draft.state.originalText, db, {
-      classification: { ...decision.classification, project: existing || requested },
+      classification: { ...decision.classification, project: category?.name },
       source: draft.state.source,
     });
     remove.run(owner, revision);
     return entry;
+  });
+
+  const confirmAction = db.transaction((owner: string, revision: string) => {
+    const draft = get(owner);
+    if (!draft || draft.revision !== revision || !draft.state.source || draft.state.reminder) return;
+    const decision = getDecision(draft);
+    if (decision?.action !== 'create_category' && decision?.action !== 'update_entry' && decision?.action !== 'plan') return;
+    const plan = decision.action === 'plan' ? decision.steps
+      : decision.action === 'create_category' ? [{ tool: 'create_category' as const, name: decision.name }]
+        : [{ tool: 'update_entry' as const, entryId: decision.entryId, status: decision.status, category: decision.category }];
+    const expired = !draft.state.expiresAt || draft.state.expiresAt < Date.now();
+    const result = expired ? { action: 'expired' as const } : executePlan(db, owner, plan,
+      draft.state.targetVersions ?? (draft.state.targetVersion && decision.action === 'update_entry' ? { [decision.entryId]: draft.state.targetVersion } : {}));
+    logAgentAction(db, owner, revision, decision.action, plan, result);
+    // Even failed/expired plans are retired, never re-run against changed data.
+    remove.run(owner, revision);
+    return result;
   });
 
   const schedule = db.prepare(`
@@ -76,6 +96,7 @@ export function telegramDrafts(db: Database) {
     get,
     begin,
     confirm,
+    confirmAction,
     confirmReminder,
     claim: (id: number) => claimUpdate.run(id, new Date().toISOString()).changes === 1,
     update: (owner: string, revision: string, state: ConversationState) => update.run(JSON.stringify(state), owner, revision).changes === 1,

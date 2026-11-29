@@ -41,12 +41,54 @@ Gemini распознаёт дату или время действия в об�
 При обрыве между приёмом сообщения Telegram и записью результата в SQLite возможна
 повторная доставка. Явные просьбы со словом «напомни» и доставка работают без Gemini.
 
+## Категории и агентный V1
+
+**Тип**, **статус** и **категория** — три независимых измерения записи. Типы:
+«Заметка / Идея / Желание / Задача / Событие / Покупка». Статусы:
+«Входящие / В работе / Готово / Архив». Категории — пользовательские,
+например «Аниме», «Подарки», «Подарки на Новый год».
+
+- Mini App: отдельная панель категорий со счётчиками и фильтром, создание,
+  переименование, удаление, выбор категории у каждой записи. Удаление категории
+  **не удаляет** её записи: они переходят в «Без категории».
+- Бот: Gemini предлагает существующую категорию либо новую, которую создаёт
+  **только после** нажатия «✓ Создать и сохранить» или текстового подтверждения.
+  Категорию можно создать и отдельно по запросу «Создай категорию Аниме».
+- При запуске миграция v8 создаёт таблицу `categories`, `entries.category_id`
+  и переносит старые ненулевые метки `project` в настоящие категории.
+  Колонка `project` сохранена как совместимое отображаемое имя категории.
+- Агентный **V1-каркас**: разрешены создание категории, поиск последних записей,
+  изменение статуса и категории сохранённых записей, переименование/удаление категорий, отмена существующих напоминаний.
+  До 6 операций можно объединить в один атомарный план.
+  Для изменений — предпросмотр и подтверждение в Telegram. Действия
+  проверяются на сервере, связаны с owner_id и ревизией черновика;
+  повторное подтверждение, протухший план (15 минут) и устаревшая ревизия отклоняются.
+  LLMProvider отделён от исполнения, имеется ограниченный Tool Registry и
+  журнал действий `/api/agent/activity` (в интерфейсе раскрывающийся блок).
+  Ответ на старое Telegram-сообщение используется как контекст нового запроса,
+  а не как разрешение подтвердить старый черновик. Поиск пока
+  ограничен последними 40 записями. Полноценный многопроходный
+  Agent Loop с автоматическими вызовами read-инструментов пока не реализован:
+  текущий планировщик делает один LLM-вызов на ход диалога.
+  Не реализованы произвольные команды,
+  работа с файлами, браузером или сторонними сервисами — они потребуют
+  отдельных контролируемых инструментов.
+- В отсутствие Gemini агентные команды не выполняются, а обычные записи и
+  напоминания продолжают обрабатываться существующим fallback.
+
+Перед первым деплоем с миграцией v8 сделайте SQLite-снимок через
+`apps/api/backup.mjs` (см. раздел Data & ops). Миграция автоматически
+выполнится при старте. Не накатывайте патч поверх другой несопоставимой ветки
+без `git apply --check`.
+
 ## API
 
 - `GET /api/health` — public
+- `GET /api/agent/activity` — последние 30 результатов подтверждённых агентных действий владельца
+- `GET /api/categories`, `POST /api/categories` `{name}`, `PATCH /api/categories/:id` `{name}`, `DELETE /api/categories/:id` — категории владельца
 - `GET /api/entries` — list of the owner's entries
 - `POST /api/entries` `{text}` (1–10000 chars) — synchronous commit first, async classification after
-- `PATCH /api/entries/:id` `{title?, kind?, project?, status?, tags?}` — `404` for other owners' ids
+- `PATCH /api/entries/:id` `{title?, kind?, category_id?: UUID|null, project?, status?, tags?}` — `404` for other owners' ids
 - `DELETE /api/entries/:id`
 - `GET /api/entries/export` — one-click JSON backup of the owner's entries
 
@@ -57,7 +99,7 @@ Auth: `x-telegram-init-data` header, HMAC-validated server-side (±1 h freshness
 - Default: deterministic rule-based classifier (prefixes `Идея:/Задача:/…`, Russian/English keyword sets, `#tags`). This is not AI and works offline.
 - Optional: set `GEMINI_API_KEY` and, if needed, `GEMINI_MODEL` (default `gemini-3.5-flash`). Requests have a 10 s timeout and one retry on 429/5xx.
 - The entry is committed before classification. On provider failure, rules take over. The UI shows which classifier ran. The original text and fields edited by the user are preserved.
-- Classifier-picked projects are restricted to `PROJECT_ALLOWLIST` ∪ the owner's existing projects ∪ `Inbox`; manual project edits in the UI are user-controlled.
+- Background classification can only select an existing category, or a category explicitly approved in `PROJECT_ALLOWLIST`. Other names proposed by Gemini require Telegram confirmation. Manual category edits in the UI are owner-scoped.
 
 ## Data & ops
 

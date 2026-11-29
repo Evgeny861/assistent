@@ -1,12 +1,14 @@
 import { Bot, Context, InlineKeyboard } from 'grammy';
 import type { Database } from 'better-sqlite3';
 import { directSave, planConversation } from './conversation.js';
-import { findProject, getAvailableProjects, getExistingProjects, projectAllowlist } from './classifier.js';
+import { getExistingProjects, projectAllowlist } from './classifier.js';
 import { getDecision, TelegramDraft, telegramDrafts } from './telegramDrafts.js';
 import type { Entry } from './db.js';
 import { isTelegramUserAllowed } from './auth.js';
 import { defaultReminderTimeZone, formatReminder, planReminder, reminderRequest } from './reminderTime.js';
 import { reminders } from './reminders.js';
+import { findCategory } from './categories.js';
+import { AGENT_CONFIRM_TTL_MS, agentCandidates, findEntries, logConversation, reminderCandidates } from './agent.js';
 
 export interface TelegramBotLog {
   info: (msg: string) => void;
@@ -48,6 +50,7 @@ export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL }: Tele
     log.warn('Invalid REMINDER_TIME_ZONE, using Europe/Moscow');
     reminderTimeZone = defaultReminderTimeZone;
   }
+  const statusLabels: Record<string, string> = { inbox: 'Входящие', active: 'В работе', done: 'Готово', archived: 'Архив' };
   const kindLabels = {
     note: 'Заметка', idea: 'Идея', wish: 'Желание', task: 'Задача', event: 'Событие', purchase: 'Покупка',
   };
@@ -84,7 +87,7 @@ export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL }: Tele
 
   async function clearDraftKeyboard(ctx: Context, draft?: TelegramDraft) {
     const decision = draft && getDecision(draft);
-    if (draft?.state.reminder || decision?.action === 'draft' || (decision?.action === 'clarify' && decision.choices.length)) {
+    if (draft?.state.reminder || ['draft', 'create_category', 'update_entry', 'plan'].includes(decision?.action ?? '') || (decision?.action === 'clarify' && decision.choices.length)) {
       await clearKeyboard(ctx, draft?.messageId);
     }
   }
@@ -101,6 +104,28 @@ export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL }: Tele
       }
     }
     await ctx.reply(text);
+  }
+
+  async function showAgentResult(ctx: Context, draft: TelegramDraft, result: NonNullable<ReturnType<typeof drafts.confirmAction>>) {
+    const display = (item: typeof result): string => item.action === 'batch'
+      ? item.steps.map((step) => display(step)).join('\n')
+      : item.action === 'expired' ? 'План устарел, ничего не изменено. Повтори запрос.'
+      : item.action === 'cancelled_reminder' ? '✓ Напоминание отменено.'
+      : item.action === 'renamed_category' ? `✓ Категория переименована в «${item.name}».`
+      : item.action === 'deleted_category' ? `✓ Категория «${item.name}» удалена, записи сохранены.`
+      : item.action === 'created_category' ? `✓ Категория «${item.name}» создана.`
+      : item.action === 'updated' ? `✓ Изменено: ${item.title}\nСтатус: ${statusLabels[item.status] ?? item.status}\nКатегория: ${item.category ?? 'Без категории'}`
+      : item.action === 'stale' ? 'План устарел: данные записи или напоминания изменились. Ничего не изменено.'
+      : item.action === 'missing' ? 'Запись не найдена. Ничего не изменено.'
+      : 'Действие не выполнено: некорректные параметры.';
+    const label = display(result);
+    if (draft.messageId != null && ctx.chat) {
+      try {
+        await ctx.api.editMessageText(ctx.chat.id, draft.messageId, label, { reply_markup: { inline_keyboard: [] } });
+        return;
+      } catch { await clearKeyboard(ctx, draft.messageId); }
+    }
+    await ctx.reply(label);
   }
 
   async function showReminderResult(
@@ -155,7 +180,38 @@ ${reminder.draft.title}`;
   async function respond(ctx: Context, owner: string, draft: TelegramDraft, previous: TelegramDraft | undefined, saveDirectly: boolean) {
     await clearDraftKeyboard(ctx, previous);
     const projects = [...new Set([...getExistingProjects(db, owner), ...projectAllowlist])];
-    const state = await planConversation(draft.state, projects, reminderTimeZone);
+    const requestedManagement = /(?:категори|создай|отмет|помет|перенес|перемест|покажи|найди|ищи|список|заверш|архивир|готово|измен[иь]|отмени|напоминан)/iu.test(draft.state.turns.at(-1)?.text ?? '') || draft.state.turns.some((turn) => turn.decision?.action === 'update_entry');
+    const candidates = requestedManagement || draft.state.replyContext ? agentCandidates(db, owner) : [];
+    const upcoming = requestedManagement ? reminderCandidates(db, owner) : [];
+    const state = await planConversation(draft.state, projects, reminderTimeZone, candidates, upcoming);
+    const planned = state.turns.at(-1)?.decision;
+    if (planned?.action === 'update_entry') {
+      const target = candidates.find((c) => c.id === planned.entryId);
+      if (!target || (!planned.status && planned.category === undefined)) {
+        state.turns[state.turns.length - 1].decision = { action: 'reply', text: 'Не смог однозначно выбрать запись. Уточни название или найди её в приложении.' };
+      } else {
+        state.targetVersion = target.updated_at;
+      }
+    }
+    if (planned?.action === 'plan') {
+      const versions: Record<string, string> = {};
+      let invalid = false;
+      for (const step of planned.steps) {
+        if (step.tool === 'update_entry') {
+          const target = candidates.find((c) => c.id === step.entryId);
+          if (!target || (!step.status && step.category === undefined)) invalid = true;
+          else versions[target.id] = target.updated_at;
+        } else if (step.tool === 'cancel_reminder') {
+          if (!upcoming.some((item) => item.entryId === step.entryId)) invalid = true;
+        }
+      }
+      if (invalid) {
+        state.turns[state.turns.length - 1].decision = { action: 'reply', text: 'Не могу однозначно определить все записи или напоминания для действия. Уточни запрос.' };
+      } else state.targetVersions = versions;
+    }
+    if (planned?.action === 'plan' || planned?.action === 'update_entry' || planned?.action === 'create_category') {
+      state.expiresAt = Date.now() + AGENT_CONFIRM_TTL_MS;
+    }
     const decision = state.turns.at(-1)?.decision;
     if (!decision || !drafts.update(owner, draft.revision, state)) return;
     if (state.reminder) {
@@ -174,9 +230,9 @@ ${reminder.draft.title}`;
     let text: string;
     if (decision.action === 'draft') {
       const { title, kind, project } = decision.classification;
-      const existing = project && findProject(getAvailableProjects(db, owner), project);
+      const existing = project && findCategory(db, owner, project)?.name;
       const entryText = `${kindLabels[kind]}: ${title}`;
-      if (project && !existing) {
+      if (project && project.trim().toLowerCase() !== 'inbox' && !existing) {
         text = `Создать категорию «${project}» и сохранить запись?\n${entryText}`;
         keyboard.text('✓ Создать и сохранить', `draft:${draft.revision}:s`);
       } else {
@@ -184,6 +240,38 @@ ${reminder.draft.title}`;
         text = `${question}\n${entryText}`;
         keyboard.text('✓ Сохранить', `draft:${draft.revision}:s`);
       }
+    } else if (decision.action === 'create_category') {
+      text = `Создать пустую категорию «${decision.name}»?`;
+      keyboard.text('✓ Создать категорию', `draft:${draft.revision}:s`);
+    } else if (decision.action === 'update_entry') {
+      const target = candidates.find((c) => c.id === decision.entryId);
+      if (!target) return;
+      const changes = [
+        decision.status !== undefined ? `Статус: ${statusLabels[target.status] ?? target.status} → ${statusLabels[decision.status]}` : undefined,
+        decision.category !== undefined ? `Категория: ${target.category ?? 'Без категории'} → ${decision.category ?? 'Без категории'}${decision.category && !findCategory(db, owner, decision.category) ? ' (создать новую)' : ''}` : undefined,
+      ].filter(Boolean).join('\n');
+      text = `Изменить запись «${target.title}»?\n${changes}`;
+      keyboard.text('✓ Применить', `draft:${draft.revision}:s`);
+    } else if (decision.action === 'plan') {
+      const steps = decision.steps.map((step, index) => {
+        if (step.tool === 'create_category') return `${index + 1}. Создать категорию «${step.name}»`;
+        if (step.tool === 'rename_category') return `${index + 1}. Переименовать категорию «${step.from}» → «${step.to}»`;
+        if (step.tool === 'delete_category') return `${index + 1}. Удалить категорию «${step.name}» (записи сохранятся)`;
+        if (step.tool === 'cancel_reminder') {
+          const item = upcoming.find((r) => r.entryId === step.entryId);
+          return `${index + 1}. Отменить напоминание «${item?.title ?? 'неизвестно'}»`;
+        }
+        const target = candidates.find((c) => c.id === step.entryId);
+        const changes = [step.status ? `статус → ${statusLabels[step.status]}` : undefined,
+          step.category !== undefined ? `категория → ${step.category ?? 'Без категории'}` : undefined].filter(Boolean).join(', ');
+        return `${index + 1}. «${target?.title ?? 'неизвестно'}»: ${changes}`;
+      });
+      text = `Применить план из ${steps.length} действий?\n${steps.join('\n')}\nИзменения выполняются вместе: при ошибке — откат.`;
+      keyboard.text('✓ Применить план', `draft:${draft.revision}:s`);
+    } else if (decision.action === 'find_entries') {
+      const found = findEntries(db, owner, decision.query);
+      text = found.length ? `Найдено записей: ${found.length}\n${found.map((entry) => `• ${entry.title} — ${entry.category ?? 'Без категории'} (${statusLabels[entry.status] ?? entry.status})`).join('\n')}` : 'Совпадений нет. Попробуй другое название.';
+      drafts.remove(owner, draft.revision);
     } else if (decision.action === 'clarify') {
       text = decision.question;
       for (const [i, choice] of decision.choices.entries()) keyboard.text(choice, `draft:${draft.revision}:${i}`).row();
@@ -192,17 +280,30 @@ ${reminder.draft.title}`;
     } else {
       return;
     }
+    if (decision.action === 'draft' || decision.action === 'create_category' || decision.action === 'update_entry' || decision.action === 'plan') {
+      keyboard.text('Отмена', `draft:${draft.revision}:c`);
+    }
     const hasKeyboard = keyboard.inline_keyboard.some((row) => row.length);
     const message = await ctx.reply(text, hasKeyboard ? { reply_markup: keyboard } : undefined);
+    logConversation(db, owner, 'assistant', text);
     if (!drafts.attach(owner, draft.revision, message.message_id) && hasKeyboard) {
       await clearKeyboard(ctx, message.message_id);
     }
   }
 
-  const takeText = db.transaction((updateId: number, owner: string, text: string, chatId: number, now: number, replyingTo?: number) => {
+  const takeText = db.transaction((updateId: number, owner: string, text: string, chatId: number, now: number, replyingTo?: number, replyContext?: string) => {
     if (!drafts.claim(updateId)) return { action: 'ignore' } as const;
+    logConversation(db, owner, 'user', text, replyContext);
     const previous = drafts.get(owner);
-    if (replyingTo != null && replyingTo !== previous?.messageId) return { action: 'stale' } as const;
+    if (replyingTo != null && replyingTo !== previous?.messageId) {
+      // An old message is context for a NEW plan, never a way to confirm
+      // an old callback/revision or accidentally confirm the current draft.
+      if (/^(?:да|подтверждаю|сохрани|запиши)$/iu.test(text)) return { action: 'stale' } as const;
+      const draft = drafts.begin(owner, text, undefined, now);
+      draft.state.replyContext = replyContext?.slice(0, 600);
+      drafts.update(owner, draft.revision, draft.state);
+      return { action: 'plan', previous, draft } as const;
+    }
     const control = text.toLowerCase().replace(/[.!]+$/u, '').trim();
     const decision = previous && getDecision(previous);
     if (/^(?:да(?:,?\s+(?:запиши|сохрани))?|подтверждаю|сохрани|запиши)$/u.test(control)) {
@@ -212,13 +313,17 @@ ${reminder.draft.title}`;
         if (result) return { action: 'reminder-result', previous, result } as const;
         return { action: 'reminder-question', question: previous.state.reminder.question } as const;
       }
+      if (decision?.action === 'create_category' || decision?.action === 'update_entry' || decision?.action === 'plan') {
+        const result = drafts.confirmAction(owner, previous.revision);
+        return result ? { action: 'agent-result', previous, result } as const : { action: 'empty' } as const;
+      }
       if (decision?.action === 'draft') {
         const saved = drafts.confirm(owner, previous.revision);
         return saved ? { action: 'saved', previous, saved } as const : { action: 'empty' } as const;
       }
     }
     if (/^(?:отмена|отмени|(?:пока )?не (?:сохраняй|записывай|напоминай))$/u.test(control)
-      || (control === 'нет' && (!previous || decision?.action === 'draft' || previous.state.reminder))) {
+      || (control === 'нет' && (!previous || ['draft', 'create_category', 'update_entry', 'plan'].includes(decision?.action ?? '') || previous.state.reminder))) {
       if (previous) drafts.remove(owner, previous.revision);
       return { action: 'cancel', previous } as const;
     }
@@ -238,7 +343,10 @@ ${reminder.draft.title}`;
     if (text.length > 4096) return void ctx.reply('Слишком длинное сообщение, разбей его на части.');
     const owner = String(ctx.from.id);
     const replied = ctx.message.reply_to_message;
-    const result = takeText(ctx.update.update_id, owner, text, ctx.chat.id, ctx.message.date * 1000, replied?.from?.id === ctx.me.id ? replied.message_id : undefined);
+    const relevantReply = replied && (replied.from?.id === ctx.me.id || replied.from?.id === ctx.from.id);
+    const result = takeText(ctx.update.update_id, owner, text, ctx.chat.id, ctx.message.date * 1000,
+      relevantReply ? replied.message_id : undefined,
+      relevantReply && 'text' in replied ? replied.text : undefined);
     switch (result.action) {
       case 'ignore': return;
       case 'stale': await ctx.reply('Это сообщение уже не связано с активным черновиком.'); return;
@@ -248,6 +356,7 @@ ${reminder.draft.title}`;
         await ctx.reply(result.previous ? 'Хорошо, не сохраняю.' : 'Активного черновика нет.');
         return;
       case 'saved': await showSaved(ctx, result.previous, result.saved); return;
+      case 'agent-result': await showAgentResult(ctx, result.previous, result.result); return;
       case 'reminder': await showReminderDraft(ctx, owner, result.draft, result.previous); return;
       case 'reminder-result': await showReminderResult(ctx, result.previous, result.result); return;
       case 'reminder-question':
@@ -260,7 +369,14 @@ ${reminder.draft.title}`;
   const takeButton = db.transaction((owner: string, revision: string, messageId: number | undefined, button: string) => {
     const previous = drafts.get(owner);
     if (previous?.revision !== revision || previous.messageId !== messageId) return;
-    if (button === 's') {
+    if (button === 'c') {
+      drafts.remove(owner, revision);
+      return { action: 'cancel', previous } as const;
+    }
+    if (button === 's' && (getDecision(previous)?.action === 'create_category' || getDecision(previous)?.action === 'update_entry' || getDecision(previous)?.action === 'plan')) {
+      const result = drafts.confirmAction(owner, revision);
+      if (result) return { action: 'agent-result', previous, result } as const;
+    } else if (button === 's') {
       const saved = drafts.confirm(owner, revision);
       if (saved) return { action: 'saved', previous, saved } as const;
     } else {
@@ -270,7 +386,7 @@ ${reminder.draft.title}`;
     }
   });
 
-  bot.callbackQuery(/^draft:([0-9a-f-]{36}):(s|[0-2])$/u, async (ctx) => {
+  bot.callbackQuery(/^draft:([0-9a-f-]{36}):(s|c|[0-2])$/u, async (ctx) => {
     const [, revision, button] = ctx.match;
     const owner = String(ctx.from.id);
     const result = takeButton(owner, revision, ctx.callbackQuery.message?.message_id, button);
@@ -279,7 +395,9 @@ ${reminder.draft.title}`;
     } catch {
       log.warn('Could not acknowledge Telegram draft button');
     }
+    if (result?.action === 'cancel') { await clearDraftKeyboard(ctx, result.previous); await ctx.reply('Хорошо, отменено.'); }
     if (result?.action === 'saved') await showSaved(ctx, result.previous, result.saved);
+    if (result?.action === 'agent-result') await showAgentResult(ctx, result.previous, result.result);
     if (result?.action === 'plan') await respond(ctx, owner, result.draft, result.previous, false);
   });
   const takeReminderButton = db.transaction((owner: string, revision: string, messageId: number | undefined, button: string, chatId: number) => {

@@ -133,7 +133,14 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
       ? { action: 'clarify', question: 'Хочешь сходить или узнать дату?', choices: ['Хочу сходить', 'Узнать дату'] }
       : latest === 'Узнать дату'
         ? { action: 'reply', text: 'Сейчас у меня нет доступа к поиску.' }
-        : latest === 'Хочу сходить'
+        : latest === 'Создай категорию Аниме'
+          ? { action: 'create_category', name: 'Аниме' }
+          : latest === 'Покажи подарки на Новый год'
+            ? { action: 'find_entries', query: 'Подарки на Новый год' }
+            : latest === 'Отметь подарок папе готовым'
+              ? { action: 'update_entry', entryId: data.candidates.find((e: { title: string }) => e.title === nextGift)?.id,
+                status: 'done' }
+      : latest === 'Хочу сходить'
           ? { action: 'clarify', question: 'Добавить на эти выходные?', choices: ['Да', 'Нет'] }
           : {
           action: 'draft',
@@ -438,6 +445,36 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   ]);
   assert.equal(scheduled().length, initialGiftReminders, 'gift occasions leave reminders untouched');
   assert.equal(errors.length, 1, 'no additional errors during gift category prompts');
+  const rows = db.prepare('SELECT id, category_id FROM entries WHERE owner_id = ? ORDER BY rowid').all('111') as { id: string; category_id: string | null }[];
+  assert.ok(rows.slice(initialGifts).every((row) => row.category_id), 'all confirmed gifts have a persistent category ID');
+  assert.equal((db.prepare('SELECT COUNT(*) AS c FROM categories WHERE owner_id = ?').get('111') as { c: number }).c, 3);
+
+  const initialCategories = (db.prepare('SELECT name FROM categories WHERE owner_id = ?').all('111') as { name: string }[]).map((c) => c.name);
+  const createAnime = await giftDraft(111, 'Создай категорию Аниме');
+  assert.match(createAnime.text!, /Создать пустую категорию «Аниме»/u);
+  assert.deepEqual((db.prepare('SELECT name FROM categories WHERE owner_id = ?').all('111') as { name: string }[]).map((c) => c.name), initialCategories,
+    'AI cannot create a category before confirmation');
+  queue.push(press(112, 111, createAnime.message_id, menu(createAnime)[0].callback_data));
+  await waitFor(() => Boolean(db.prepare("SELECT 1 FROM categories WHERE name = 'Аниме' AND owner_id = '111'").get()), 'category created after confirmation');
+  assert.equal(entries().length, initialGifts + 4, 'empty category does not create a bogus record');
+
+  const updateGift = await giftDraft(113, 'Отметь подарок папе готовым');
+  assert.match(updateGift.text!, /Изменить запись/u);
+  assert.match(updateGift.text!, /Статус: Входящие → Готово/u);
+  const nextGiftRow = db.prepare('SELECT id, status FROM entries WHERE original_text = ? AND owner_id = ?').get(nextGift, '111') as { id: string; status: string };
+  assert.equal(nextGiftRow.status, 'inbox', 'status unchanged until confirmation');
+  queue.push(press(114, 111, updateGift.message_id, menu(updateGift)[0].callback_data));
+  await waitFor(() => (db.prepare('SELECT status FROM entries WHERE id = ?').get(nextGiftRow.id) as { status: string }).status === 'done',
+    'agent executes only after confirmation');
+  queue.push(press(115, 111, updateGift.message_id, menu(updateGift)[0].callback_data));
+  await waitFor(() => calls.some((call) => call.callback_query_id === '115'), 'double confirmation rejected');
+
+  queue.push(privateText(116, 111, 'Покажи подарки на Новый год'));
+  await waitFor(() => calls.some((call) => call.method === 'sendMessage' && call.text?.includes('Найдено записей:')), 'agent read-only search');
+  const searchGift = calls.find((call) => call.method === 'sendMessage' && call.text?.includes('Найдено записей:'))!;
+  assert.match(searchGift.text!, /Найдено записей/u);
+  assert.equal((db.prepare('SELECT COUNT(*) AS c FROM telegram_drafts').get() as { c: number }).c, 0, 'read-only search does not leave an active draft');
+
 });
 
 

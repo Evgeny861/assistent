@@ -1,15 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Lightbulb, Plus, Search, Check, Archive, Trash2, Download } from 'lucide-react';
+import { Lightbulb, Plus, Search, Check, Archive, Trash2, Download, FolderPlus, Pencil } from 'lucide-react';
 import './style.css';
 
 type Entry = {
   id: string; original_text: string; title: string; kind: string;
-  project: string; status: string; tags: string[]; ai_state: string; classification_source: 'gemini' | 'rules' | null; created_at: string;
+  project: string; category_id: string | null; status: string; tags: string[]; ai_state: string; classification_source: 'gemini' | 'rules' | null; created_at: string;
   reminder_due_at?: number | null;
   reminder_time_zone?: string | null;
   reminder_status?: keyof typeof REMINDER_LABELS | null;
 };
+
+type Category = { id: string; name: string; entry_count: number };
+type AgentEvent = { id: string; action: string; outcome: string; summary: string; created_at: string };
 
 declare global {
   interface Window {
@@ -50,18 +53,16 @@ async function api(path: string, options: RequestInit = {}) {
   return r.json();
 }
 
-function Card({ x, onChanged, onDelete }: { x: Entry; onChanged: () => void; onDelete: (id: string) => void }) {
+function Card({ x, categories, onChanged, onDelete }: { x: Entry; categories: Category[]; onChanged: () => void; onDelete: (id: string) => void }) {
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(x.title);
-  const [project, setProject] = useState(x.project);
   const [tags, setTags] = useState((x.tags || []).join(', '));
-  useEffect(() => { setTitle(x.title); setProject(x.project); setTags((x.tags || []).join(', ')); }, [x.id, x.title, x.project, x.tags]);
+  useEffect(() => { setTitle(x.title); setTags((x.tags || []).join(', ')); }, [x.id, x.title, x.project, x.tags]);
   async function send(patch: Record<string, unknown>) {
     try { await api('/entries/' + x.id, { method: 'PATCH', body: JSON.stringify(patch) }); onChanged(); }
     catch (e) { alert(String(e)); }
   }
   const saveTitle = () => { const v = title.trim(); if (v && v !== x.title) void send({ title: v }); else setTitle(x.title); };
-  const saveProject = () => { const v = project.trim() || 'Inbox'; if (v !== x.project) void send({ project: v }); else setProject(x.project); };
   const saveTags = () => {
     const arr = tags.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 8);
     const next = JSON.stringify(arr);
@@ -76,7 +77,7 @@ function Card({ x, onChanged, onDelete }: { x: Entry; onChanged: () => void; onD
   return (
     <article className="entry">
       <div className="entryhead">
-        <span className="tag">{x.project}</span>
+        <span className="tag" title="Категория">{x.category_id ? `📁 ${x.project}` : "Без категории"}</span>
         <span className={'badge ' + (x.ai_state === 'done' ? 'ok' : x.ai_state === 'failed' ? 'err' : 'wait')}>
           {x.ai_state === 'done' ? (x.classification_source ? labels[x.classification_source] : 'Разобрано') : x.ai_state === 'failed' ? 'Не разобрано' : 'Ожидает разбор'}
         </span>
@@ -111,7 +112,12 @@ function Card({ x, onChanged, onDelete }: { x: Entry; onChanged: () => void; onD
             {STATUSES.map((k) => <option key={k} value={k}>{STATUS_LABELS[k]}</option>)}
           </select>
           <input value={title} onChange={(e) => setTitle(e.target.value)} onBlur={saveTitle} placeholder="Заголовок" maxLength={180} aria-label="Заголовок" />
-          <input value={project} onChange={(e) => setProject(e.target.value)} onBlur={saveProject} placeholder="Проект" maxLength={100} aria-label="Проект" />
+          <label className="category-picker">Категория
+            <select value={x.category_id || ''} onChange={(e) => void send({ category_id: e.target.value || null })} aria-label="Категория">
+              <option value="">Без категории</option>
+              {categories.map((c) => <option value={c.id} key={c.id}>{c.name}</option>)}
+            </select>
+          </label>
           <input value={tags} onChange={(e) => setTags(e.target.value)} onBlur={saveTags} placeholder="Теги через запятую" aria-label="Теги" />
         </div>}
       </div>
@@ -121,6 +127,11 @@ function Card({ x, onChanged, onDelete }: { x: Entry; onChanged: () => void; onD
 
 function App() {
   const [items, setItems] = useState<Entry[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [agentEvents, setAgentEvents] = useState<AgentEvent[]>([]);
+  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [categoryName, setCategoryName] = useState('');
+  const [addingCategory, setAddingCategory] = useState(false);
   const [text, setText] = useState('');
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
@@ -131,7 +142,10 @@ function App() {
   const [loading, setLoading] = useState(true);
   async function refresh() {
     try {
-      setItems(await api('/entries'));
+      const [entries, groups, activity] = await Promise.all([api('/entries'), api('/categories'), api('/agent/activity')]);
+      setItems(entries);
+      setCategories(groups);
+      setAgentEvents(activity);
       setError(''); setAuthError(false);
     }
     catch (e) {
@@ -152,6 +166,28 @@ function App() {
     catch (e) { if ((e as Error & { status?: number }).status === 401) setAuthError(true); else setError(String(e)); }
     finally { setBusy(false); }
   }
+  async function createCategory() {
+    const name = categoryName.trim();
+    if (!name) return;
+    try {
+      const created = await api('/categories', { method: 'POST', body: JSON.stringify({ name }) });
+      await refresh(); setCategoryName(''); setAddingCategory(false); setCategoryFilter(created.id);
+    } catch (e) { setError(String(e)); }
+  }
+  async function rename(id: string, current: string) {
+    const name = prompt('Новое название категории', current)?.trim();
+    if (!name || name === current) return;
+    try { await api('/categories/' + id, { method: 'PATCH', body: JSON.stringify({ name }) }); await refresh(); }
+    catch (e) { setError(String(e)); }
+  }
+  async function removeCategory(category: Category) {
+    if (!confirm(`Удалить категорию «${category.name}»? ${category.entry_count} записей останутся, но будут без категории.`)) return;
+    try {
+      await api('/categories/' + category.id, { method: 'DELETE' });
+      if (categoryFilter === category.id) setCategoryFilter('all');
+      await refresh();
+    } catch (e) { setError(String(e)); }
+  }
   async function remove(id: string) {
     try { await api('/entries/' + id, { method: 'DELETE' }); await refresh(); }
     catch (e) { setError(String(e)); }
@@ -171,6 +207,7 @@ function App() {
   const filtered = items.filter((x) =>
     (filter === 'all' || x.kind === filter) &&
     (statusFilter === 'all' || x.status === statusFilter) &&
+    (categoryFilter === 'all' || (categoryFilter === 'uncategorized' ? !x.category_id : x.category_id === categoryFilter)) &&
     `${x.title} ${x.original_text} ${x.project} ${(x.tags || []).join(' ')}`.toLowerCase().includes(query.toLowerCase()));
 
   return (
@@ -210,16 +247,47 @@ function App() {
             <h2>Мои записи</h2>
             <div className="search"><Search size={16} /><input placeholder="Поиск" value={query} onChange={(e) => setQuery(e.target.value)} /></div>
           </div>
+          <section className="category-area" aria-label="Категории">
+            <div className="category-heading">
+              <h3>Категории <small>({categories.length})</small></h3>
+              <button type="button" onClick={() => setAddingCategory(!addingCategory)}><FolderPlus size={16} /> Новая категория</button>
+            </div>
+            {addingCategory && <form className="category-create" onSubmit={(e) => { e.preventDefault(); void createCategory(); }}>
+              <input autoFocus maxLength={100} placeholder="Название категории, например Аниме" value={categoryName} onChange={(e) => setCategoryName(e.target.value)} />
+              <button type="submit" disabled={!categoryName.trim()}>Создать</button>
+              <button type="button" onClick={() => setAddingCategory(false)}>Отмена</button>
+            </form>}
+            <div className="filters category-filters">
+              <button className={categoryFilter === 'all' ? 'selected' : ''} onClick={() => setCategoryFilter('all')}>Все категории</button>
+              <button className={categoryFilter === 'uncategorized' ? 'selected' : ''} onClick={() => setCategoryFilter('uncategorized')}>Без категории ({items.filter((i) => !i.category_id).length})</button>
+              {categories.map((c) => <span className="category-pill" key={c.id}>
+                <button className={categoryFilter === c.id ? 'selected' : ''} onClick={() => setCategoryFilter(c.id)}>📁 {c.name} ({c.entry_count})</button>
+                <button aria-label={`Переименовать «${c.name}»`} title="Переименовать" onClick={() => void rename(c.id, c.name)}><Pencil size={13}/></button>
+                <button aria-label={`Удалить «${c.name}»`} title="Удалить категорию" onClick={() => void removeCategory(c)}><Trash2 size={13}/></button>
+              </span>)}
+            </div>
+          </section>
+          <details className="agent-activity">
+            <summary>История действий агента ({agentEvents.length})</summary>
+            {agentEvents.length === 0 ? <p>Пока нет подтверждённых действий агента.</p> :
+              <div className="activity-list">{agentEvents.map((event) => <div key={event.id}>
+                <span>{new Date(event.created_at).toLocaleString('ru-RU')}</span>
+                <strong>{event.action === 'plan' ? 'План' : event.action === 'create_category' ? 'Создать категорию' : 'Изменить запись'}</strong>
+                <span>{event.outcome === 'batch' ? '✓ Выполнено' : event.outcome === 'expired' ? 'Истекло' : `Не выполнено: ${event.outcome}`}</span>
+              </div>)}</div>}
+          </details>
+          <div className="filter-caption">Тип записи</div>
           <div className="filters">{['all', ...KINDS].map((k) => (
             <button className={filter === k ? 'selected' : ''} key={k} onClick={() => setFilter(k)}>{k === 'all' ? 'Все' : KIND_LABELS[k]}</button>
           ))}</div>
+          <div className="filter-caption">Статус</div>
           <div className="filters">{['all', ...STATUSES].map((k) => (
             <button className={statusFilter === k ? 'selected' : ''} key={k} onClick={() => setStatusFilter(k)}>{k === 'all' ? 'Любой статус' : STATUS_LABELS[k]}</button>
           ))}</div>
           {error && <div className="error">{error}</div>}
           {loading ? <div className="empty">Загрузка…</div>
             : filtered.length === 0 ? <div className="empty">Пока ничего нет. Добавь первую мысль ✨</div>
-            : <div className="cards">{filtered.map((x) => <Card key={x.id} x={x} onChanged={refresh} onDelete={(id) => void remove(id)} />)}</div>}
+            : <div className="cards">{filtered.map((x) => <Card key={x.id} x={x} categories={categories} onChanged={refresh} onDelete={(id) => void remove(id)} />)}</div>}
         </section>
       </main>
     </div>

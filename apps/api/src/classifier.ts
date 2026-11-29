@@ -1,5 +1,6 @@
 import type { Database } from 'better-sqlite3';
 import { z } from 'zod';
+import { categoryKey, ensureCategory, findCategory, listCategories, validCategoryName } from './categories.js';
 
 // Classification is OPTIONAL and never blocks saving.
 // Deterministic rules first (this is not AI); Gemini behind the same interface when configured.
@@ -145,9 +146,7 @@ async function safeClassify(classifier: Classifier, text: string, existing: stri
 }
 
 export function getExistingProjects(db: Database, ownerId: string): string[] {
-  const rows = db.prepare("SELECT DISTINCT project FROM entries WHERE owner_id = ? AND project != 'Inbox'")
-    .all(ownerId) as { project: string }[];
-  return rows.map(({ project }) => project);
+  return listCategories(db, ownerId).map(({ name }) => name);
 }
 
 export function getAvailableProjects(db: Database, ownerId: string): string[] {
@@ -181,25 +180,38 @@ export async function classifyEntry(entry: { id: string; owner_id: string; origi
       source = deterministicClassifier.name;
     }
     if (!result) return 'failed';
-    let project = result.project;
-    if (project && project !== 'Inbox') {
-      const p = project;
-      if (!existingProjects.includes(p) && !projectAllowlist.some((a) => a.toLowerCase() === p.toLowerCase())) {
-        project = undefined; // drop unknown project, keep current
-      }
-    }
+    // The AI cannot create arbitrary categories in the background. It can
+    // select existing categories; configured allowlist values are explicitly approved.
+    const wanted = result.project;
+    const approvedByConfig = wanted && projectAllowlist.some((a) => categoryKey(a) === categoryKey(wanted));
     const now = new Date().toISOString();
     const tags = result.tags.length ? JSON.stringify(result.tags) : entry.tags;
-    const res = db.prepare(`
-      UPDATE entries SET
-        title = CASE WHEN json_extract(manual_fields, '$.title') THEN title ELSE ? END,
-        kind = CASE WHEN json_extract(manual_fields, '$.kind') THEN kind ELSE ? END,
-        project = CASE WHEN json_extract(manual_fields, '$.project') THEN project ELSE ? END,
-        tags = CASE WHEN json_extract(manual_fields, '$.tags') THEN tags ELSE ? END,
-        ai_state = 'done', classification_source = ?, updated_at = ?
-      WHERE id = ? AND owner_id = ? AND ai_state = 'pending' AND updated_at = ?
-    `).run(result.title, result.kind, project || entry.project, tags, source, now, entry.id, entry.owner_id, entry.updated_at);
-    return res.changes > 0 ? 'done' : 'skipped';
+    const applied = db.transaction(() => {
+      const fresh = db.prepare(`SELECT ai_state, updated_at, manual_fields, project, category_id
+        FROM entries WHERE id = ? AND owner_id = ?`).get(entry.id, entry.owner_id) as {
+        ai_state: string; updated_at: string; manual_fields: string; project: string; category_id: string | null;
+      } | undefined;
+      if (!fresh || fresh.ai_state !== 'pending' || fresh.updated_at !== entry.updated_at) return 0;
+      const manual = JSON.parse(fresh.manual_fields) as Record<string, boolean>;
+      let category = wanted ? findCategory(db, entry.owner_id, wanted) : undefined;
+      if (!category && wanted && approvedByConfig && validCategoryName(wanted) && !manual.project && !manual.category_id) {
+        category = ensureCategory(db, entry.owner_id, wanted);
+      }
+      const chosen = manual.project || manual.category_id ? undefined : category;
+      const res = db.prepare(`
+        UPDATE entries SET
+          title = CASE WHEN json_extract(manual_fields, '$.title') THEN title ELSE ? END,
+          kind = CASE WHEN json_extract(manual_fields, '$.kind') THEN kind ELSE ? END,
+          project = CASE WHEN json_extract(manual_fields, '$.project') OR json_extract(manual_fields, '$.category_id') THEN project ELSE ? END,
+          category_id = CASE WHEN json_extract(manual_fields, '$.project') OR json_extract(manual_fields, '$.category_id') THEN category_id ELSE ? END,
+          tags = CASE WHEN json_extract(manual_fields, '$.tags') THEN tags ELSE ? END,
+          ai_state = 'done', classification_source = ?, updated_at = ?
+        WHERE id = ? AND owner_id = ? AND ai_state = 'pending' AND updated_at = ?
+      `).run(result.title, result.kind, chosen?.name ?? fresh.project, chosen?.id ?? fresh.category_id,
+        tags, source, now, entry.id, entry.owner_id, entry.updated_at);
+      return res.changes;
+    })();
+    return applied > 0 ? 'done' : 'skipped';
   } catch {
     return 'failed'; // fail-open: entry stays pending, original text untouched
   }
