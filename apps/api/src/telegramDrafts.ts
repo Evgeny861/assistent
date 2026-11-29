@@ -91,7 +91,7 @@ export function telegramDrafts(db: Database) {
       const entry = db.prepare(`SELECT id, title, status, updated_at FROM entries
         WHERE id = ? AND owner_id = ?`).get(target.id, owner) as
         { id: string; title: string; status: string; updated_at: string } | undefined;
-      if (!entry || entry.updated_at !== target.updatedAt || !['inbox', 'active'].includes(entry.status)) {
+      if (!entry || entry.updated_at !== target.updatedAt || entry.status !== 'active') {
         remove.run(owner, revision);
         return { stale: true } as const;
       }

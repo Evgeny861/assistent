@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Lightbulb, Plus, Search, Check, Archive, Trash2, Download, FolderPlus, Pencil } from 'lucide-react';
+import { Lightbulb, Plus, Search, Archive, ArchiveRestore, Trash2, Download, FolderPlus, Pencil } from 'lucide-react';
 import './style.css';
 
 type Entry = {
@@ -25,13 +25,13 @@ const KIND_LABELS: Record<string, string> = {
   note: 'Заметка', idea: 'Идея', wish: 'Желание', task: 'Задача', event: 'Событие', purchase: 'Покупка',
 };
 const STATUS_LABELS: Record<string, string> = {
-  inbox: 'Входящие', active: 'В работе', done: 'Готово', archived: 'Архив',
+  active: 'Активные', archived: 'Архив',
 };
 const REMINDER_LABELS = {
   pending: 'Напомню', sending: 'Отправляется', sent: 'Напоминание отправлено',
   failed: 'Не удалось отправить напоминание', cancelled: 'Напоминание отменено',
 };
-const STATUSES = ['inbox', 'active', 'done', 'archived'] as const;
+const STATUSES = ['active', 'archived'] as const;
 
 async function api(path: string, options: RequestInit = {}) {
   const headers: Record<string, string> = {
@@ -97,8 +97,9 @@ function Card({ x, categories, onChanged, onDelete }: { x: Entry; categories: Ca
         <button type="button" aria-expanded={editing} aria-controls={`entry-edit-${x.id}`} onClick={() => setEditing(!editing)}>
           {editing ? 'Закрыть' : 'Редактировать'}
         </button>
-        <button title="Готово" onClick={() => void send({ status: 'done' })}><Check size={16} /></button>
-        <button title="Архив" onClick={() => void send({ status: 'archived' })}><Archive size={16} /></button>
+        {x.status === 'archived'
+          ? <button title="Вернуть в активные" onClick={() => void send({ status: 'active' })}><ArchiveRestore size={16} /></button>
+          : <button title="В архив" onClick={() => void send({ status: 'archived' })}><Archive size={16} /></button>}
         <button title="Удалить" className="danger" onClick={() => { if (confirm('Удалить запись?')) onDelete(x.id); }}>
           <Trash2 size={16} />
         </button>
@@ -135,7 +136,7 @@ function App() {
   const [text, setText] = useState('');
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('all');
-  const [statusFilter, setStatusFilter] = useState('all');
+  const [listMode, setListMode] = useState<'active' | 'archived'>('active');
   const [error, setError] = useState('');
   const [authError, setAuthError] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -204,15 +205,13 @@ function App() {
     } catch (e) { setError(String(e)); }
   }
 
-  const categoryItems = items.filter((item) => statusFilter === 'archived'
-    ? item.status === 'archived' : item.status !== 'archived');
+  const categoryItems = items.filter((item) => (item.status === 'archived') === (listMode === 'archived'));
   const categoryCounts = new Map<string | null, number>();
   for (const item of categoryItems) {
     categoryCounts.set(item.category_id, (categoryCounts.get(item.category_id) ?? 0) + 1);
   }
   const filtered = categoryItems.filter((x) =>
     (filter === 'all' || x.kind === filter) &&
-    (statusFilter === 'all' || x.status === statusFilter) &&
     (categoryFilter === 'all' || (categoryFilter === 'uncategorized' ? !x.category_id : x.category_id === categoryFilter)) &&
     `${x.title} ${x.original_text} ${x.project} ${(x.tags || []).join(' ')}`.toLowerCase().includes(query.toLowerCase()));
 
@@ -239,14 +238,14 @@ function App() {
         </section>
         <section className="compose">
           <textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="Что пришло в голову?" maxLength={10000} />
-          <div className="composebar"><span>Сначала во входящие, затем авто-разбор</span>
+          <div className="composebar"><span>Сохраняется в активные записи</span>
             <button disabled={busy || !text.trim()} onClick={() => void add()}><Plus size={17} /> Сохранить</button>
           </div>
         </section>
         <div className="stats">
           <div><b>{items.length}</b><span>Всего записей</span></div>
-          <div><b>{items.filter((x) => x.status === 'active').length}</b><span>В работе</span></div>
-          <div><b>{items.filter((x) => x.status === 'done').length}</b><span>Готово</span></div>
+          <div><b>{items.filter((x) => x.status === 'active').length}</b><span>Активные</span></div>
+          <div><b>{items.filter((x) => x.status === 'archived').length}</b><span>Архив</span></div>
         </div>
         <section className="entries">
           <div className="sectiontitle">
@@ -287,9 +286,10 @@ function App() {
             <button className={filter === k ? 'selected' : ''} key={k} onClick={() => setFilter(k)}>{k === 'all' ? 'Все' : KIND_LABELS[k]}</button>
           ))}</div>
           <div className="filter-caption">Статус</div>
-          <div className="filters">{['all', ...STATUSES].map((k) => (
-            <button className={statusFilter === k ? 'selected' : ''} key={k} onClick={() => setStatusFilter(k)}>{k === 'all' ? 'Все кроме архива' : STATUS_LABELS[k]}</button>
-          ))}</div>
+          <div className="filters">
+            <button className={listMode === 'active' ? 'selected' : ''} aria-pressed={listMode === 'active'} onClick={() => setListMode('active')}>Активные</button>
+            <button className={listMode === 'archived' ? 'selected' : ''} aria-pressed={listMode === 'archived'} onClick={() => setListMode('archived')}>Архив</button>
+          </div>
           {error && <div className="error">{error}</div>}
           {loading ? <div className="empty">Загрузка…</div>
             : filtered.length === 0 ? <div className="empty">Пока ничего нет. Добавь первую мысль ✨</div>

@@ -25,7 +25,7 @@ const migrations: Migration[] = [
           title TEXT NOT NULL,
           kind TEXT NOT NULL DEFAULT 'note',
           project TEXT NOT NULL DEFAULT 'Inbox',
-          status TEXT NOT NULL DEFAULT 'inbox',
+          status TEXT NOT NULL DEFAULT 'active',
           tags TEXT NOT NULL DEFAULT '[]',
           ai_state TEXT NOT NULL DEFAULT 'pending',
           created_at TEXT NOT NULL,
@@ -178,6 +178,38 @@ const migrations: Migration[] = [
       CREATE INDEX idx_telegram_search_results_entry ON telegram_search_results(entry_id);
     `),
   },
+  {
+    version: 11,
+    up: () => db.exec(`
+      UPDATE entries SET status = 'active', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE status = 'inbox';
+      UPDATE entries SET status = 'archived', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE status = 'done';
+      DELETE FROM telegram_drafts
+      WHERE EXISTS (
+        SELECT 1 FROM json_tree(telegram_drafts.state)
+        WHERE key = 'status' AND value IN ('inbox', 'done')
+      );
+
+      DROP TRIGGER cancel_closed_entry_reminder;
+      CREATE TRIGGER cancel_closed_entry_reminder AFTER UPDATE OF status ON entries
+      WHEN NEW.status = 'archived'
+      BEGIN
+        UPDATE reminders SET status = 'cancelled'
+        WHERE entry_id = NEW.id AND status IN ('pending', 'sending', 'failed');
+      END;
+      CREATE TRIGGER enforce_entry_status_on_insert BEFORE INSERT ON entries
+      WHEN NEW.status NOT IN ('active', 'archived')
+      BEGIN
+        SELECT RAISE(ABORT, 'Invalid entry status');
+      END;
+      CREATE TRIGGER enforce_entry_status_on_update BEFORE UPDATE OF status ON entries
+      WHEN NEW.status NOT IN ('active', 'archived')
+      BEGIN
+        SELECT RAISE(ABORT, 'Invalid entry status');
+      END;
+    `),
+  },
 ];
 function migrate() {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
@@ -223,7 +255,7 @@ export function addEntry(
     id: randomUUID(), owner_id: owner, original_text: text,
     title: classification?.title ?? text.trim().slice(0, 90),
     kind: classification?.kind ?? 'note', project: classification?.project ?? 'Inbox', category_id: null,
-    status: 'inbox', tags: JSON.stringify(classification?.tags ?? []),
+    status: 'active', tags: JSON.stringify(classification?.tags ?? []),
     ai_state: completed ? 'done' : 'pending', classification_source: completed?.source ?? null,
     created_at: now, updated_at: now,
   };

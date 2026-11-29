@@ -56,7 +56,7 @@ const entryPatchSchema = z.object({
   // Manual project edit: user-controlled, max 100 chars. Classifier projects are separately constrained.
   project: z.string().trim().min(1).max(100).optional(), // legacy client compatibility
   category_id: z.string().uuid().nullable().optional(),
-  status: z.enum(['inbox', 'active', 'done', 'archived']).optional(),
+  status: z.enum(['active', 'archived']).optional(),
   tags: z.array(z.string().trim().min(1).max(30)).max(8).optional(),
 }).strict();
 

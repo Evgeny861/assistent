@@ -33,12 +33,12 @@ export function reminders(db: Database) {
   const snooze = db.prepare(`
     UPDATE reminders SET status = 'pending', due_at = ?, next_attempt_at = ?, telegram_message_id = NULL, attempts = 0
     WHERE entry_id = ? AND owner_id = ? AND status = 'sent' AND telegram_message_id = ?
-      AND EXISTS (SELECT 1 FROM entries WHERE id = reminders.entry_id AND status IN ('inbox', 'active'))
+      AND EXISTS (SELECT 1 FROM entries WHERE id = reminders.entry_id AND status = 'active')
     RETURNING time_zone
   `);
-  const done = db.prepare(`
-    UPDATE entries SET status = 'done', updated_at = ?
-    WHERE id = ? AND owner_id = ? AND status IN ('inbox', 'active')
+  const archive = db.prepare(`
+    UPDATE entries SET status = 'archived', updated_at = ?
+    WHERE id = ? AND owner_id = ? AND status = 'active'
       AND EXISTS (
         SELECT 1 FROM reminders WHERE entry_id = entries.id AND status = 'sent' AND telegram_message_id = ?
       )
@@ -52,8 +52,8 @@ export function reminders(db: Database) {
       const row = snooze.get(dueAt, dueAt, id, owner, messageId) as { time_zone: string } | undefined;
       if (row) return { dueAt, timeZone: row.time_zone };
     },
-    done: (id: string, owner: string, messageId: number) =>
-      done.run(new Date().toISOString(), id, owner, messageId).changes === 1,
+    archive: (id: string, owner: string, messageId: number) =>
+      archive.run(new Date().toISOString(), id, owner, messageId).changes === 1,
   };
 }
 
@@ -74,7 +74,7 @@ export function startReminderDelivery(
     )
     RETURNING *
   `);
-  const title = db.prepare("SELECT title FROM entries WHERE id = ? AND status IN ('inbox', 'active')");
+  const title = db.prepare("SELECT title FROM entries WHERE id = ? AND status = 'active'");
   const finish = db.prepare(`
     UPDATE reminders SET status = ?, telegram_message_id = ?, next_attempt_at = ?, lease_until = NULL
     WHERE entry_id = ? AND status = 'sending' AND lease_until = ?
@@ -93,7 +93,7 @@ export function startReminderDelivery(
         continue;
       }
       const keyboard = new InlineKeyboard()
-        .text('✓ Готово', `rem:${reminder.entry_id}:d`)
+        .text('В архив', `rem:${reminder.entry_id}:d`)
         .text('Через 10 минут', `rem:${reminder.entry_id}:z`);
       // grammY's type refers to its AbortSignal polyfill. Node's native signal is compatible at runtime.
       const signal = AbortSignal.timeout(requestTimeoutMs) as unknown as Parameters<Api['sendMessage']>[3];

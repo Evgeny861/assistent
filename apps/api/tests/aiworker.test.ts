@@ -38,7 +38,7 @@ test('AI worker: crash recovery, backoff without fast retries, max attempts, con
   const getRow = (id: string) => db.prepare('SELECT * FROM entries WHERE id = ?').get(id) as Row | undefined;
 
   // 1) Crash recovery: pending rows left by a dead process are classified by a fresh worker.
-  ins.run(UUID1, '9', 'Идея: переключить VPN', 'Идея: переключить VPN', 'note', 'Inbox', 'inbox', '[]', 'pending', 0, '', NOW(), NOW());
+  ins.run(UUID1, '9', 'Идея: переключить VPN', 'Идея: переключить VPN', 'note', 'Inbox', 'active', '[]', 'pending', 0, '', NOW(), NOW());
   const w1 = new AiWorker(db, { pollMs: 50 });
   w1.start();
   await waitFor(() => getRow(UUID1)?.ai_state === 'done', 10_000);
@@ -51,7 +51,7 @@ test('AI worker: crash recovery, backoff without fast retries, max attempts, con
 
   // 2) A second worker instance (simulated restart) recovers another pending row.
   geminiAvailable = true;
-  ins.run(UUID2, '9', 'задача: написать отчёт', 'задача: написать отчёт', 'note', 'Inbox', 'inbox', '[]', 'pending', 0, '', NOW(), NOW());
+  ins.run(UUID2, '9', 'задача: написать отчёт', 'задача: написать отчёт', 'note', 'Inbox', 'active', '[]', 'pending', 0, '', NOW(), NOW());
   const w2 = new AiWorker(db, { pollMs: 50 });
   w2.start();
   await waitFor(() => getRow(UUID2)?.ai_state === 'done', 10_000);
@@ -62,7 +62,7 @@ test('AI worker: crash recovery, backoff without fast retries, max attempts, con
 
   // 3) Backoff: a row that cannot be classified (empty text defeats both classifiers)
   //    gets next_ai_at in the future and is NOT retried immediately (no fast retry loop).
-  ins.run(UUID3, '9', '', '', 'note', 'Inbox', 'inbox', '[]', 'pending', 0, '', NOW(), NOW());
+  ins.run(UUID3, '9', '', '', 'note', 'Inbox', 'active', '[]', 'pending', 0, '', NOW(), NOW());
   const w3 = new AiWorker(db, { pollMs: 50, maxAttempts: 5 });
   w3.start();
   await waitFor(() => (getRow(UUID3)?.ai_attempts ?? 0) >= 1, 10_000);
@@ -82,14 +82,14 @@ test('AI worker: crash recovery, backoff without fast retries, max attempts, con
   assert.equal(getRow(UUID3)!.ai_state, 'failed');
 
   // 5) Optimistic concurrency: a deleted entry is skipped, not resurrected or miscounted.
-  ins.run(UUID4, '9', 'желание: съездить в море', 'желание: съездить в море', 'note', 'Inbox', 'inbox', '[]', 'pending', 0, '', NOW(), NOW());
+  ins.run(UUID4, '9', 'желание: съездить в море', 'желание: съездить в море', 'note', 'Inbox', 'active', '[]', 'pending', 0, '', NOW(), NOW());
   const snapshot4 = getRow(UUID4)!;
   db.prepare('DELETE FROM entries WHERE id = ?').run(UUID4);
   assert.equal(await classifyEntry(snapshot4, db), 'skipped');
   assert.equal(getRow(UUID4), undefined, 'deleted entry stays deleted');
 
   // 6) Optimistic concurrency: a concurrently modified entry (stale updated_at) is skipped.
-  ins.run(UUID5, '9', 'событие: концерт 12.12', 'событие: концерт 12.12', 'note', 'Inbox', 'inbox', '[]', 'pending', 0, '', NOW(), NOW());
+  ins.run(UUID5, '9', 'событие: концерт 12.12', 'событие: концерт 12.12', 'note', 'Inbox', 'active', '[]', 'pending', 0, '', NOW(), NOW());
   const snapshot5 = getRow(UUID5)!;
   // Advance updated_at by a full second — NOW() alone can land in the same
   // millisecond as the snapshot, which would defeat the optimistic guard.

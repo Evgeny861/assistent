@@ -51,7 +51,7 @@ export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL }: Tele
     log.warn('Invalid REMINDER_TIME_ZONE, using Europe/Moscow');
     reminderTimeZone = defaultReminderTimeZone;
   }
-  const statusLabels: Record<string, string> = { inbox: 'Входящие', active: 'В работе', done: 'Готово', archived: 'Архив' };
+  const statusLabels: Record<string, string> = { active: 'Активные', archived: 'Архив' };
   const kindLabels = {
     note: 'Заметка', idea: 'Идея', wish: 'Желание', task: 'Задача', event: 'Событие', purchase: 'Покупка',
   };
@@ -94,7 +94,7 @@ export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL }: Tele
   }
 
   async function showSaved(ctx: Context, draft: TelegramDraft, entry: Entry) {
-    const project = entry.project === 'Inbox' ? 'во входящие' : `в «${entry.project}»`;
+    const project = entry.project === 'Inbox' ? 'без категории' : `в «${entry.project}»`;
     const text = `✓ Сохранено ${project}\n${entry.title}`;
     if (draft.messageId != null && ctx.chat) {
       try {
@@ -264,7 +264,7 @@ ${reminder.draft.title}`;
           : 'Не нашёл исходную запись. Уточни её название — новую карточку не создаю.');
         return;
       }
-      if (!['inbox', 'active'].includes(matches[0].status)) {
+      if (matches[0].status !== 'active') {
         drafts.remove(owner, draft.revision);
         await ctx.reply('Задача уже завершена или архивирована. Напоминание не создано.');
         return;
@@ -285,7 +285,7 @@ ${reminder.draft.title}`;
     // Similar but non-identical names must never be merged by a guess.
     if (state.reminder && !state.targetEntry && !draft.state.replyContext) {
       const matches = findReferencedEntries(db, owner, state.reminder.draft.title)
-        .filter((entry) => ['inbox', 'active'].includes(entry.status));
+        .filter((entry) => entry.status === 'active');
       if (matches.length > 1) {
         drafts.remove(owner, draft.revision);
         await ctx.reply('Есть несколько задач с таким названием. Уточни конкретную запись, чтобы не создать дубль.');
@@ -449,7 +449,7 @@ ${reminder.draft.title}`;
         ? 'Нашёл несколько записей. Ответь на сообщение с одной конкретной записью.'
         : 'Не нашёл исходную запись. Уточни её название — новую карточку не создаю.' } as const;
       const target = matches[0];
-      if (!['inbox', 'active'].includes(target.status ?? 'inbox'))
+      if (target.status !== 'active')
         return { action: 'context-error', message: 'Задача уже завершена или архивирована. Напоминание не создано.' } as const;
       const current = db.prepare(`SELECT due_at AS dueAt, status FROM reminders WHERE owner_id = ? AND entry_id = ?`)
         .get(owner, target.id) as { dueAt: number; status: string } | undefined;
@@ -477,7 +477,7 @@ ${reminder.draft.title}`;
           : 'Не нашёл это напоминание среди твоих записей. Уточни его название.' } as const;
       }
       const target = reference.reminder;
-      if (!['pending', 'sent', 'failed'].includes(target.status) || !['inbox', 'active'].includes(target.entryStatus)) {
+      if (!['pending', 'sent', 'failed'].includes(target.status) || target.entryStatus !== 'active') {
         return { action: 'context-error', message: 'Это напоминание уже закрыто или отправляется. Ничего не изменено.' } as const;
       }
       const proposalBase = priorReschedule?.tool === 'reschedule_reminder' && priorReschedule.entryId === target.entryId
@@ -551,7 +551,7 @@ ${reminder.draft.title}`;
     if (request !== undefined) {
       const parsed = planReminder(request, now, reminderTimeZone);
       const matches = parsed.draft.title
-        ? findReferencedEntries(db, owner, parsed.draft.title).filter((entry) => ['inbox', 'active'].includes(entry.status))
+        ? findReferencedEntries(db, owner, parsed.draft.title).filter((entry) => entry.status === 'active')
         : [];
       if (matches.length > 1) {
         return { action: 'context-error', message: 'Нашёл несколько существующих записей с таким названием. Уточни нужную, чтобы не создать дубль.' } as const;
@@ -701,7 +701,7 @@ ${reminder.draft.title}`;
     if (messageId == null) return;
     let text: string | undefined;
     if (button === 'c' && scheduled.cancel(id, owner)) text = 'Напоминание отменено.';
-    if (button === 'd' && scheduled.done(id, owner, messageId)) text = 'Задача выполнена.';
+    if (button === 'd' && scheduled.archive(id, owner, messageId)) text = 'Запись в архиве.';
     if (button === 'z') {
       const snoozed = scheduled.snooze(id, owner, messageId);
       if (snoozed) text = `Напомню ${formatReminder(snoozed.dueAt, snoozed.timeZone)}.`;

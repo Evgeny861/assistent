@@ -17,7 +17,7 @@ export function findEntries(db: Database, owner: string, query: string): AgentCa
     return words.every((word) => text.includes(word));
   }).slice(0, 8);
 }
-export type AgentUpdate = { entryId: string; status?: 'inbox' | 'active' | 'done' | 'archived'; category?: string | null };
+export type AgentUpdate = { entryId: string; status?: 'active' | 'archived'; category?: string | null };
 export type AgentResult =
   | { action: 'updated'; title: string; status: string; category: string | null }
   | { action: 'created_category'; name: string }
@@ -58,7 +58,7 @@ export function updateEntryAction(db: Database, owner: string, action: AgentUpda
 
 export type AgentWriteStep =
   | { tool: 'create_category'; name: string }
-  | { tool: 'update_entry'; entryId: string; status?: 'inbox' | 'active' | 'done' | 'archived'; category?: string | null }
+  | { tool: 'update_entry'; entryId: string; status?: 'active' | 'archived'; category?: string | null }
   | { tool: 'cancel_reminder'; entryId: string }
   | { tool: 'reschedule_reminder'; entryId: string; dueAt: number }
   | { tool: 'rename_category'; from: string; to: string }
@@ -99,7 +99,7 @@ export function executeStep(db: Database, owner: string, step: AgentWriteStep,
       WHERE entry_id = ? AND owner_id = ? AND status = ? AND due_at = ?
         AND status IN ('sent', 'pending', 'failed')
         AND EXISTS (SELECT 1 FROM entries e WHERE e.id = reminders.entry_id
-          AND e.owner_id = ? AND e.status IN ('inbox', 'active'))`)
+          AND e.owner_id = ? AND e.status = 'active')`)
       .run(step.dueAt, step.dueAt, step.entryId, owner, previous.status, previous.dueAt, owner);
     if (!updated.changes) return { action: 'stale' };
     const row = db.prepare(`SELECT e.title, r.time_zone AS timeZone

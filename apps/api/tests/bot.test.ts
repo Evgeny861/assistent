@@ -144,7 +144,7 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
                 ? { action: 'find_entries', query: 'обслуживание гейзера на даче' }
             : latest === 'Отметь подарок папе готовым'
               ? { action: 'update_entry', entryId: data.candidates.find((e: { title: string }) => e.title === nextGift)?.id,
-                status: 'done' }
+                status: 'archived' }
       : latest === 'Хочу сходить'
           ? { action: 'clarify', question: 'Добавить на эти выходные?', choices: ['Да', 'Нет'] }
           : {
@@ -370,7 +370,7 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   assert.equal(sent().length, 2);
   const delivered = sent().at(-1)!;
   assert.match(delivered.text!, /забрать заказ/u);
-  assert.deepEqual(menu(delivered).map(({ text }) => text), ['✓ Готово', 'Через 10 минут']);
+  assert.deepEqual(menu(delivered).map(({ text }) => text), ['В архив', 'Через 10 минут']);
   queue.push(
     press(32, 111, delivered.message_id, menu(delivered)[1].callback_data),
     press(33, 111, delivered.message_id, menu(delivered)[1].callback_data),
@@ -469,11 +469,11 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
 
   const updateGift = await giftDraft(113, 'Отметь подарок папе готовым');
   assert.match(updateGift.text!, /Изменить запись/u);
-  assert.match(updateGift.text!, /Статус: Входящие → Готово/u);
+  assert.match(updateGift.text!, /Статус: Активные → Архив/u);
   const nextGiftRow = db.prepare('SELECT id, status FROM entries WHERE original_text = ? AND owner_id = ?').get(nextGift, '111') as { id: string; status: string };
-  assert.equal(nextGiftRow.status, 'inbox', 'status unchanged until confirmation');
+  assert.equal(nextGiftRow.status, 'active', 'status unchanged until confirmation');
   queue.push(press(114, 111, updateGift.message_id, menu(updateGift)[0].callback_data));
-  await waitFor(() => (db.prepare('SELECT status FROM entries WHERE id = ?').get(nextGiftRow.id) as { status: string }).status === 'done',
+  await waitFor(() => (db.prepare('SELECT status FROM entries WHERE id = ?').get(nextGiftRow.id) as { status: string }).status === 'archived',
     'agent executes only after confirmation');
   queue.push(press(115, 111, updateGift.message_id, menu(updateGift)[0].callback_data));
   await waitFor(() => calls.some((call) => call.callback_query_id === '115'), 'double confirmation rejected');
@@ -564,7 +564,7 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   const beforeLinkCount = entries().length;
   const quotedSearch = privateText(124, 111, 'Поставь для этой записи напоминание на среду на 11', 90007);
   (quotedSearch.message as Record<string, unknown>).reply_to_message = {
-    ...botMessage(90007, 111), text: 'Найдено записей: 1\n• Проверить фильтр под мойкой — Дом (Входящие)',
+    ...botMessage(90007, 111), text: 'Найдено записей: 1\n• Проверить фильтр под мойкой — Дом (Активные)',
   };
   const savedDraftIndex = draftMessages().length;
   queue.push(quotedSearch);
@@ -712,7 +712,7 @@ test('reminder time planning preserves local dates and asks about missing or amb
   const { proposeReschedule, isRescheduleRequest } = await import('../src/reminderContext.js');
   const original = { entryId: 'reference', title: 'Купить Тане на новый год наушники',
     originalText: 'Купить Тане на новый год наушники', dueAt: Date.parse('2026-11-29T11:00:00Z'),
-    timeZone: zone, status: 'sent' as const, entryStatus: 'inbox', telegramMessageId: 123 };
+    timeZone: zone, status: 'sent' as const, entryStatus: 'active', telegramMessageId: 123 };
   const at = Date.parse('2026-11-29T14:51:00Z');
   assert.ok(isRescheduleRequest('перенеси на послезавтра'));
   assert.equal(proposeReschedule('перенеси на послезавтра', at, original).dueAt, Date.parse('2026-12-01T11:00:00Z'));

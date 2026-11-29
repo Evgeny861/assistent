@@ -76,6 +76,59 @@ const USER_B = { id: 222, first_name: 'Bob' };
 const initA = () => makeInitData(USER_A, BOT_TOKEN);
 const initB = () => makeInitData(USER_B, BOT_TOKEN);
 
+test('legacy entry statuses migrate and cannot be assigned again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ideaflow-status-migration-'));
+  const dbPath = join(dir, 'test.db');
+  const headers = { 'x-telegram-init-data': initA() };
+  try {
+    const first = await startServer({}, dbPath);
+    let inboxId: string;
+    let completedId: string;
+    try {
+      const inbox = await j('POST', first.base + '/api/entries', { text: 'Новая задача' }, headers);
+      const completed = await j('POST', first.base + '/api/entries', { text: 'Старая готовая задача' }, headers);
+      assert.equal(inbox.data.status, 'active');
+      inboxId = String(inbox.data.id);
+      completedId = String(completed.data.id);
+    } finally {
+      await first.cleanup();
+    }
+    const legacy = new Database(dbPath);
+    try {
+      legacy.exec(`
+        DROP TRIGGER enforce_entry_status_on_insert;
+        DROP TRIGGER enforce_entry_status_on_update;
+        DELETE FROM schema_migrations WHERE version = 11;
+      `);
+      const setStatus = legacy.prepare('UPDATE entries SET status = ? WHERE id = ?');
+      assert.equal(setStatus.run('inbox', inboxId).changes, 1);
+      assert.equal(setStatus.run('done', completedId).changes, 1);
+    } finally {
+      legacy.close();
+    }
+    const upgraded = await startServer({}, dbPath);
+    try {
+      const migrated = new Database(dbPath);
+      try {
+        const status = migrated.prepare('SELECT status FROM entries WHERE id = ?');
+        assert.deepEqual(status.get(inboxId), { status: 'active' });
+        assert.deepEqual(status.get(completedId), { status: 'archived' });
+        assert.throws(() => migrated.prepare("UPDATE entries SET status = 'done' WHERE id = ?").run(inboxId),
+          /Invalid entry status/u);
+      } finally {
+        migrated.close();
+      }
+      for (const status of ['inbox', 'done']) {
+        assert.equal((await j('PATCH', upgraded.base + '/api/entries/' + inboxId, { status }, headers)).status, 400);
+      }
+    } finally {
+      await upgraded.cleanup();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('public health, no secret leakage', async (t) => {
   const { base, cleanup } = await startServer();
   t.after(cleanup);
@@ -89,7 +142,7 @@ test('unauthenticated requests are 401 (dev bypass off)', async (t) => {
   t.after(cleanup);
   assert.equal((await j('GET', base + '/api/entries')).status, 401);
   assert.equal((await j('POST', base + '/api/entries', { text: 'x' })).status, 401);
-  assert.equal((await j('PATCH', base + '/api/entries/00000000-0000-4000-8000-000000000000', { status: 'done' })).status, 401);
+  assert.equal((await j('PATCH', base + '/api/entries/00000000-0000-4000-8000-000000000000', { status: 'archived' })).status, 401);
   assert.equal((await j('DELETE', base + '/api/entries/00000000-0000-4000-8000-000000000000')).status, 401);
 });
 
@@ -133,7 +186,7 @@ test('Telegram initData: CRUD, owner isolation, forged/expired/empty rejected', 
   assert.equal(listB.status, 200);
   assert.equal((listB.data as unknown as { length: number }).length, 0);
   // B cannot patch/delete A's entry
-  assert.equal((await j('PATCH', base + `/api/entries/${id}`, { status: 'done' }, { 'x-telegram-init-data': initB() })).status, 404);
+  assert.equal((await j('PATCH', base + `/api/entries/${id}`, { status: 'archived' }, { 'x-telegram-init-data': initB() })).status, 404);
   assert.equal((await j('DELETE', base + `/api/entries/${id}`, undefined, { 'x-telegram-init-data': initB() })).status, 200);
   // (DELETE returns {deleted:false} with 200 for cross-owner; verify the entry still exists for A)
   const listA2 = await j('GET', base + '/api/entries', undefined, { 'x-telegram-init-data': initA() });
@@ -147,7 +200,7 @@ test('Telegram initData: CRUD, owner isolation, forged/expired/empty rejected', 
   // Empty header value
   assert.equal((await j('GET', base + '/api/entries', undefined, { 'x-telegram-init-data': '' })).status, 401);
   // Valid patch by owner
-  const patch = await j('PATCH', base + `/api/entries/${id}`, { status: 'done' }, { 'x-telegram-init-data': initA() });
+  const patch = await j('PATCH', base + `/api/entries/${id}`, { status: 'archived' }, { 'x-telegram-init-data': initA() });
   assert.equal(patch.status, 200);
 });
 
@@ -207,7 +260,7 @@ test('input validation', async (t) => {
   assert.equal((await j('PATCH', base + `/api/entries/${id}`, { kind: 'bogus' })).status, 400);
   assert.equal((await j('PATCH', base + `/api/entries/${id}`, { status: 'bogus' })).status, 400);
   assert.equal((await j('PATCH', base + `/api/entries/${id}`, { original_text: 'hax' })).status, 400); // strict: original text not editable
-  assert.equal((await j('PATCH', base + '/api/entries/not-a-uuid', { status: 'done' })).status, 400);
+  assert.equal((await j('PATCH', base + '/api/entries/not-a-uuid', { status: 'archived' })).status, 400);
 });
 
 test('deterministic classifier: kinds, project allowlist, tags, no data loss', async (t) => {
