@@ -204,7 +204,13 @@ function App() {
     } catch (e) { setError(String(e)); }
   }
 
-  const filtered = items.filter((x) =>
+  const categoryItems = items.filter((item) => statusFilter === 'archived'
+    ? item.status === 'archived' : item.status !== 'archived');
+  const categoryCounts = new Map<string | null, number>();
+  for (const item of categoryItems) {
+    categoryCounts.set(item.category_id, (categoryCounts.get(item.category_id) ?? 0) + 1);
+  }
+  const filtered = categoryItems.filter((x) =>
     (filter === 'all' || x.kind === filter) &&
     (statusFilter === 'all' || x.status === statusFilter) &&
     (categoryFilter === 'all' || (categoryFilter === 'uncategorized' ? !x.category_id : x.category_id === categoryFilter)) &&
@@ -259,9 +265,9 @@ function App() {
             </form>}
             <div className="filters category-filters">
               <button className={categoryFilter === 'all' ? 'selected' : ''} onClick={() => setCategoryFilter('all')}>Все категории</button>
-              <button className={categoryFilter === 'uncategorized' ? 'selected' : ''} onClick={() => setCategoryFilter('uncategorized')}>Без категории ({items.filter((i) => !i.category_id).length})</button>
+              <button className={categoryFilter === 'uncategorized' ? 'selected' : ''} onClick={() => setCategoryFilter('uncategorized')}>Без категории ({categoryCounts.get(null) ?? 0})</button>
               {categories.map((c) => <span className="category-pill" key={c.id}>
-                <button className={categoryFilter === c.id ? 'selected' : ''} onClick={() => setCategoryFilter(c.id)}>📁 {c.name} ({c.entry_count})</button>
+                <button className={categoryFilter === c.id ? 'selected' : ''} onClick={() => setCategoryFilter(c.id)}>📁 {c.name} ({categoryCounts.get(c.id) ?? 0})</button>
                 <button aria-label={`Переименовать «${c.name}»`} title="Переименовать" onClick={() => void rename(c.id, c.name)}><Pencil size={13}/></button>
                 <button aria-label={`Удалить «${c.name}»`} title="Удалить категорию" onClick={() => void removeCategory(c)}><Trash2 size={13}/></button>
               </span>)}
@@ -282,7 +288,7 @@ function App() {
           ))}</div>
           <div className="filter-caption">Статус</div>
           <div className="filters">{['all', ...STATUSES].map((k) => (
-            <button className={statusFilter === k ? 'selected' : ''} key={k} onClick={() => setStatusFilter(k)}>{k === 'all' ? 'Любой статус' : STATUS_LABELS[k]}</button>
+            <button className={statusFilter === k ? 'selected' : ''} key={k} onClick={() => setStatusFilter(k)}>{k === 'all' ? 'Все кроме архива' : STATUS_LABELS[k]}</button>
           ))}</div>
           {error && <div className="error">{error}</div>}
           {loading ? <div className="empty">Загрузка…</div>
