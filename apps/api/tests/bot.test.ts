@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 // Real grammY Bot + real handlers + real SQLite, but the Telegram API is mocked:
 // the bot's ApiClient points at a local HTTP server instead of api.telegram.org.
@@ -475,6 +476,75 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   assert.match(searchGift.text!, /Найдено записей/u);
   assert.equal((db.prepare('SELECT COUNT(*) AS c FROM telegram_drafts').get() as { c: number }).c, 0, 'read-only search does not leave an active draft');
 
+  // Reply to a delivered reminder by its Telegram ID. The quoted message
+  // doesn't have to repeat the reminder title: its Telegram ID is authoritative.
+  const linked = db.prepare(`SELECT r.entry_id AS id, e.title, r.due_at AS dueAt, r.time_zone AS zone
+    FROM reminders r JOIN entries e ON e.id = r.entry_id WHERE e.original_text = ? AND r.owner_id = ?`)
+    .get(geyser, '111') as { id: string; title: string; dueAt: number; zone: string };
+  db.prepare("UPDATE reminders SET telegram_message_id = 90005, status = 'sent' WHERE entry_id = ?").run(linked.id);
+  const beforeContextEntries = entries().length;
+  const contextDraftIndex = draftMessages().length;
+  queue.push(privateText(117, 111, 'перенеси на послезавтра', 90005));
+  const replied = await nextDraft(contextDraftIndex);
+  assert.match(replied.text!, /Перенести напоминание/u);
+  assert.match(replied.text!, /в 13:00 \(МСК\)/u, 'keeps the old clock time');
+  assert.equal((db.prepare('SELECT due_at FROM reminders WHERE entry_id = ?').get(linked.id) as { due_at: number }).due_at, linked.dueAt,
+    'preview cannot modify reminder');
+  queue.push(press(118, 111, replied.message_id, menu(replied)[0].callback_data));
+  await waitFor(() => (db.prepare('SELECT due_at FROM reminders WHERE entry_id = ?').get(linked.id) as { due_at: number }).due_at !== linked.dueAt,
+    'reply-linked reminder rescheduled only after confirmation');
+  const changed = db.prepare('SELECT due_at, status FROM reminders WHERE entry_id = ?').get(linked.id) as { due_at: number; status: string };
+  assert.equal(changed.status, 'pending', 'a sent notification is reactivated');
+  assert.match((await import('../src/reminderTime.js')).formatReminder(changed.due_at, linked.zone), /в 13:00 \(МСК\)/u);
+  assert.equal(entries().length, beforeContextEntries, 'no duplicate entry');
+  queue.push(press(119, 111, replied.message_id, menu(replied)[0].callback_data));
+  await waitFor(() => calls.some((call) => call.callback_query_id === '119'), 'old approval is not replayed');
+  assert.equal((db.prepare('SELECT due_at FROM reminders WHERE entry_id = ?').get(linked.id) as { due_at: number }).due_at, changed.due_at);
+
+  // Forwarding is not itself a new record. The next natural-language command
+  // uses the saved forward as context, including a forwarded Telegram reminder.
+  const quoted = `🔔 ${linked.title}\n${(await import('../src/reminderTime.js')).formatReminder(changed.due_at, linked.zone)}`;
+  const forwarded = privateText(120, 111, quoted);
+  (forwarded.message as Record<string, unknown>).forward_origin = {
+    type: 'user', date: Math.floor(Date.now() / 1000),
+    sender_user: { id: 424242, is_bot: true, first_name: 'TestBot' },
+  };
+  queue.push(forwarded);
+  await waitFor(() => calls.some((call) => call.text?.includes('Получил пересланное сообщение')), 'forward is kept only as context');
+  assert.equal(entries().length, beforeContextEntries);
+  const forwardIndex = draftMessages().length;
+  queue.push(privateText(121, 111, 'перенеси на завтра'));
+  const forwardedPlan = await nextDraft(forwardIndex);
+  assert.match(forwardedPlan.text!, /Перенести напоминание/u);
+  assert.match(forwardedPlan.text!, /13:00 \(МСК\)/u);
+  assert.equal((db.prepare('SELECT due_at FROM reminders WHERE entry_id = ?').get(linked.id) as { due_at: number }).due_at, changed.due_at);
+  // Someone changes the reminder before approval: stale plan must not overwrite it.
+  const concurrentDue = changed.due_at + 60_000;
+  db.prepare('UPDATE reminders SET due_at = ? WHERE entry_id = ?').run(concurrentDue, linked.id);
+  queue.push(press(122, 111, forwardedPlan.message_id, menu(forwardedPlan)[0].callback_data));
+  await waitFor(() => calls.some((call) => call.method === 'editMessageText' && call.text?.includes('План устарел')),
+    'concurrent edit invalidates approved reschedule');
+  assert.equal((db.prepare('SELECT due_at FROM reminders WHERE entry_id = ?').get(linked.id) as { due_at: number }).due_at, concurrentDue);
+
+  // Two saved reminders with identical titles must never be guessed from a
+  // forwarded text, even if the LLM tries to select one.
+  const duplicate = randomUUID();
+  db.prepare(`INSERT INTO entries (id, owner_id, original_text, title, kind, project, status, tags,
+      ai_state, classification_source, created_at, updated_at, category_id)
+    SELECT ?, owner_id, original_text, title, kind, project, status, tags,
+      ai_state, classification_source, created_at, updated_at, category_id FROM entries WHERE id = ?`)
+    .run(duplicate, linked.id);
+  db.prepare(`INSERT INTO reminders (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at)
+    SELECT ?, owner_id, chat_id, due_at, time_zone, due_at FROM reminders WHERE entry_id = ?`)
+    .run(duplicate, linked.id);
+  const ambiguous = privateText(123, 111, 'перенеси на послезавтра');
+  (ambiguous.message as Record<string, unknown>).reply_to_message = {
+    ...botMessage(90006, 111), text: quoted,
+  };
+  queue.push(ambiguous);
+  await waitFor(() => calls.some((call) => call.text?.includes('Нашёл несколько похожих напоминаний')),
+    'ambiguous textual references ask rather than guess');
+
 });
 
 
@@ -496,6 +566,17 @@ test('reminder time planning preserves local dates and asks about missing or amb
   assert.equal(planReminder('завтра', now, zone, timeFirst.draft).draft.dueAt, Date.parse('2026-11-18T16:00Z'));
   assert.match(planReminder('сегодня в 16:00 купить билеты', now, zone).question!, /уже прошло/u);
   assert.match(planReminder('31.11 в 10:00 купить билеты', now, zone).question!, /Такой даты нет/u);
+  const { proposeReschedule, isRescheduleRequest } = await import('../src/reminderContext.js');
+  const original = { entryId: 'reference', title: 'Купить Тане на новый год наушники',
+    originalText: 'Купить Тане на новый год наушники', dueAt: Date.parse('2026-11-29T11:00:00Z'),
+    timeZone: zone, status: 'sent' as const, entryStatus: 'inbox', telegramMessageId: 123 };
+  const at = Date.parse('2026-11-29T14:51:00Z');
+  assert.ok(isRescheduleRequest('перенеси на послезавтра'));
+  assert.equal(proposeReschedule('перенеси на послезавтра', at, original).dueAt, Date.parse('2026-12-01T11:00:00Z'));
+  assert.equal(proposeReschedule('лучше в 19:30', at, { ...original, dueAt: Date.parse('2026-12-01T11:00:00Z') }).dueAt,
+    Date.parse('2026-12-01T16:30:00Z'), 'correction keeps the newly proposed date');
+  assert.ok(proposeReschedule('перенеси', at, original).question);
+
   assert.match(planReminder('купить билеты сегодня или завтра в 19:00', now, zone).question!, /один вариант/u);
   const dst = planReminder('25.10.2026 в 02:30 позвонить', Date.parse('2026-10-23T12:00Z'), 'Europe/Amsterdam');
   assert.match(dst.question!, /перевода часов/u);

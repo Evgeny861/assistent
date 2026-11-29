@@ -33,6 +33,8 @@ export function telegramDrafts(db: Database) {
     const state: ConversationState = {
       originalText: previous?.state.originalText ?? text,
       turns: [...(previous?.state.turns.slice(-5) ?? []), { text, sentAt }],
+      replyContext: previous?.state.replyContext,
+      replyTelegramMessageId: previous?.state.replyTelegramMessageId,
     };
     replace.run(owner, revision, JSON.stringify(state));
     return { revision, state, messageId: null };
@@ -66,7 +68,8 @@ export function telegramDrafts(db: Database) {
         : [{ tool: 'update_entry' as const, entryId: decision.entryId, status: decision.status, category: decision.category }];
     const expired = !draft.state.expiresAt || draft.state.expiresAt < Date.now();
     const result = expired ? { action: 'expired' as const } : executePlan(db, owner, plan,
-      draft.state.targetVersions ?? (draft.state.targetVersion && decision.action === 'update_entry' ? { [decision.entryId]: draft.state.targetVersion } : {}));
+      draft.state.targetVersions ?? (draft.state.targetVersion && decision.action === 'update_entry' ? { [decision.entryId]: draft.state.targetVersion } : {}),
+      draft.state.targetReminderVersions ?? {});
     logAgentAction(db, owner, revision, decision.action, plan, result);
     // Even failed/expired plans are retired, never re-run against changed data.
     remove.run(owner, revision);

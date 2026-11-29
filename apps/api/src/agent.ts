@@ -22,6 +22,7 @@ export type AgentResult =
   | { action: 'updated'; title: string; status: string; category: string | null }
   | { action: 'created_category'; name: string }
   | { action: 'cancelled_reminder'; entryId: string }
+  | { action: 'rescheduled_reminder'; entryId: string; title: string; dueAt: number; timeZone: string }
   | { action: 'renamed_category'; name: string }
   | { action: 'deleted_category'; name: string }
   | { action: 'stale' | 'missing' | 'invalid' };
@@ -59,6 +60,7 @@ export type AgentWriteStep =
   | { tool: 'create_category'; name: string }
   | { tool: 'update_entry'; entryId: string; status?: 'inbox' | 'active' | 'done' | 'archived'; category?: string | null }
   | { tool: 'cancel_reminder'; entryId: string }
+  | { tool: 'reschedule_reminder'; entryId: string; dueAt: number }
   | { tool: 'rename_category'; from: string; to: string }
   | { tool: 'delete_category'; name: string };
 export const AGENT_MAX_STEPS = 6;
@@ -68,6 +70,7 @@ export const TOOL_REGISTRY = Object.freeze({
   create_category: { readOnly: false, requiresApproval: true },
   update_entry: { readOnly: false, requiresApproval: true },
   cancel_reminder: { readOnly: false, requiresApproval: true },
+  reschedule_reminder: { readOnly: false, requiresApproval: true },
   rename_category: { readOnly: false, requiresApproval: true },
   delete_category: { readOnly: false, requiresApproval: true },
 } as const);
@@ -82,8 +85,29 @@ export function reminderCandidates(db: Database, owner: string): ReminderCandida
     WHERE r.owner_id = ? AND r.status IN ('pending', 'failed') ORDER BY r.due_at LIMIT 20`)
     .all(owner) as ReminderCandidate[];
 }
-export function executeStep(db: Database, owner: string, step: AgentWriteStep, versionById: Record<string, string>): AgentResult {
+export type ReminderVersion = { dueAt: number; status: string };
+export function executeStep(db: Database, owner: string, step: AgentWriteStep,
+  versionById: Record<string, string>, reminderVersions: Record<string, ReminderVersion> = {}): AgentResult {
   if (!Object.hasOwn(TOOL_REGISTRY, step.tool) || TOOL_REGISTRY[step.tool].readOnly) return { action: 'invalid' };
+  if (step.tool === 'reschedule_reminder') {
+    const previous = reminderVersions[step.entryId];
+    if (!previous || !Number.isSafeInteger(step.dueAt) || step.dueAt <= Date.now()) return { action: 'invalid' };
+    // Compare-and-swap: no race with an already sending reminder, a changed
+    // schedule, a closed entry, or a different owner's record.
+    const updated = db.prepare(`UPDATE reminders SET status = 'pending', due_at = ?,
+        next_attempt_at = ?, lease_until = NULL, attempts = 0, telegram_message_id = NULL
+      WHERE entry_id = ? AND owner_id = ? AND status = ? AND due_at = ?
+        AND status IN ('sent', 'pending', 'failed')
+        AND EXISTS (SELECT 1 FROM entries e WHERE e.id = reminders.entry_id
+          AND e.owner_id = ? AND e.status IN ('inbox', 'active'))`)
+      .run(step.dueAt, step.dueAt, step.entryId, owner, previous.status, previous.dueAt, owner);
+    if (!updated.changes) return { action: 'stale' };
+    const row = db.prepare(`SELECT e.title, r.time_zone AS timeZone
+      FROM reminders r JOIN entries e ON e.id = r.entry_id AND e.owner_id = r.owner_id
+      WHERE r.entry_id = ? AND r.owner_id = ?`).get(step.entryId, owner) as { title: string; timeZone: string };
+    return { action: 'rescheduled_reminder', entryId: step.entryId,
+      title: row.title, dueAt: step.dueAt, timeZone: row.timeZone };
+  }
   if (step.tool === 'create_category') return createCategoryAction(db, owner, step.name);
   if (step.tool === 'update_entry') return updateEntryAction(db, owner, step, versionById[step.entryId]);
   if (step.tool === 'rename_category') {
@@ -104,11 +128,12 @@ export function executeStep(db: Database, owner: string, step: AgentWriteStep, v
 }
 export type AgentPlanResult = AgentResult | { action: 'batch'; steps: AgentResult[] } | { action: 'expired' };
 class PlanAborted extends Error { constructor(readonly result: AgentResult) { super(result.action); } }
-export function executePlan(db: Database, owner: string, steps: AgentWriteStep[], versions: Record<string, string>): AgentPlanResult {
+export function executePlan(db: Database, owner: string, steps: AgentWriteStep[], versions: Record<string, string>,
+  reminderVersions: Record<string, ReminderVersion> = {}): AgentPlanResult {
   if (!steps.length || steps.length > AGENT_MAX_STEPS) return { action: 'invalid' };
   try {
     const done = db.transaction(() => steps.map((step) => {
-      const result = executeStep(db, owner, step, versions);
+      const result = executeStep(db, owner, step, versions, reminderVersions);
       if (result.action === 'missing' || result.action === 'stale' || result.action === 'invalid') throw new PlanAborted(result);
       return result;
     }))();

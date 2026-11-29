@@ -53,7 +53,7 @@ export function reminderRequest(text: string) {
 const dateString = (date: Date) => date.toISOString().slice(0, 10);
 const pad = (value: number) => String(value).padStart(2, '0');
 
-function wallTime(timestamp: number, timeZone: string) {
+export function reminderWallTime(timestamp: number, timeZone: string) {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }).formatToParts(timestamp);
@@ -66,17 +66,17 @@ function matchingInstants(date: string, time: string, zone: string) {
   // Sample both sides of a possible offset transition. Reject skipped or repeated wall times.
   const offsets = new Set([-dayMs, 0, dayMs].map((delta) => {
     const sample = wallMs + delta;
-    const local = wallTime(sample, zone);
+    const local = reminderWallTime(sample, zone);
     return Date.parse(`${local.date}T${local.time}:00Z`) - sample;
   }));
   return [...offsets].map((offset) => wallMs - offset).filter((instant) => {
-    const local = wallTime(instant, zone);
+    const local = reminderWallTime(instant, zone);
     return local.date === date && local.time === time;
   });
 }
 
 export function formatReminder(dueAt: number, timeZone: string) {
-  const { date, time } = wallTime(dueAt, timeZone);
+  const { date, time } = reminderWallTime(dueAt, timeZone);
   return `${date.split('-').reverse().join('.')} в ${time} (${timeZone === defaultReminderTimeZone ? 'МСК' : timeZone})`;
 }
 
@@ -91,7 +91,7 @@ export function planReminder(
   input: string, now: number, timeZone: string, previous?: ReminderDraft,
   { scheduleOnly = false } = {},
 ) {
-  const today = wallTime(now, timeZone).date;
+  const today = reminderWallTime(now, timeZone).date;
   const utcDay = Date.parse(today + 'T00:00:00Z');
   const draft: ReminderDraft = previous ? { ...previous } : { title: '', timeZone };
   let text = input.trim().replace(/^(?:(?:нет|поправка|лучше|перенеси|а|давай)[\s,:]+)+/iu, '');
@@ -121,7 +121,7 @@ export function planReminder(
     remove(duration);
     if (total > 0) {
       const dueAt = now + total * minuteMs;
-      Object.assign(draft, wallTime(dueAt, timeZone), { dueAt });
+      Object.assign(draft, reminderWallTime(dueAt, timeZone), { dueAt });
     } else {
       draft.time = undefined;
       issue = 'Через сколько минут или часов напомнить?';

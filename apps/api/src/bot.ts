@@ -9,6 +9,7 @@ import { defaultReminderTimeZone, formatReminder, planReminder, reminderRequest 
 import { reminders } from './reminders.js';
 import { findCategory } from './categories.js';
 import { AGENT_CONFIRM_TTL_MS, agentCandidates, findEntries, logConversation, reminderCandidates } from './agent.js';
+import { findReferencedEntries, isRescheduleRequest, proposeReschedule, resolveReminderReference } from './reminderContext.js';
 
 export interface TelegramBotLog {
   info: (msg: string) => void;
@@ -111,6 +112,7 @@ export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL }: Tele
       ? item.steps.map((step) => display(step)).join('\n')
       : item.action === 'expired' ? 'План устарел, ничего не изменено. Повтори запрос.'
       : item.action === 'cancelled_reminder' ? '✓ Напоминание отменено.'
+      : item.action === 'rescheduled_reminder' ? `✓ Перенесено: ${item.title}\n${formatReminder(item.dueAt, item.timeZone)}`
       : item.action === 'renamed_category' ? `✓ Категория переименована в «${item.name}».`
       : item.action === 'deleted_category' ? `✓ Категория «${item.name}» удалена, записи сохранены.`
       : item.action === 'created_category' ? `✓ Категория «${item.name}» создана.`
@@ -182,8 +184,30 @@ ${reminder.draft.title}`;
     const projects = [...new Set([...getExistingProjects(db, owner), ...projectAllowlist])];
     const requestedManagement = /(?:категори|создай|отмет|помет|перенес|перемест|покажи|найди|ищи|список|заверш|архивир|готово|измен[иь]|отмени|напоминан)/iu.test(draft.state.turns.at(-1)?.text ?? '') || draft.state.turns.some((turn) => turn.decision?.action === 'update_entry');
     const candidates = requestedManagement || draft.state.replyContext ? agentCandidates(db, owner) : [];
+    // Replying to an older entry must work even if it is no longer among
+    // the latest 40 shown to Gemini.
+    if (draft.state.replyContext) {
+      const direct = resolveReminderReference(db, owner, ctx.chat!.id,
+        draft.state.replyTelegramMessageId, draft.state.replyContext);
+      const references = findReferencedEntries(db, owner, draft.state.replyContext);
+      if (direct.kind !== 'match' && references.length > 1 && requestedManagement && !draft.state.targetReminderVersions) {
+        drafts.remove(owner, draft.revision);
+        await ctx.reply('Нашёл несколько записей с таким названием. Уточни, какую именно изменить.');
+        return;
+      }
+      const linkedId = direct.kind === 'match' ? direct.reminder.entryId : references[0]?.id;
+      if (linkedId && !candidates.some((c) => c.id === linkedId)) {
+        const linked = db.prepare(`SELECT id, title, status, NULLIF(project, 'Inbox') AS category, updated_at
+          FROM entries WHERE id = ? AND owner_id = ?`).get(linkedId, owner) as (typeof candidates)[number] | undefined;
+        if (linked) candidates.unshift(linked);
+      }
+    }
     const upcoming = requestedManagement ? reminderCandidates(db, owner) : [];
-    const state = await planConversation(draft.state, projects, reminderTimeZone, candidates, upcoming);
+    // Contextual reminder reschedules were parsed and owner-checked before
+    // reaching the LLM. Never allow the LLM to override their target/time.
+    const state = draft.state.targetReminderVersions && draft.state.source === 'rules'
+      ? draft.state
+      : await planConversation(draft.state, projects, reminderTimeZone, candidates, upcoming);
     const planned = state.turns.at(-1)?.decision;
     if (planned?.action === 'update_entry') {
       const target = candidates.find((c) => c.id === planned.entryId);
@@ -201,6 +225,8 @@ ${reminder.draft.title}`;
           const target = candidates.find((c) => c.id === step.entryId);
           if (!target || (!step.status && step.category === undefined)) invalid = true;
           else versions[target.id] = target.updated_at;
+        } else if (step.tool === 'reschedule_reminder') {
+          if (!state.targetReminderVersions?.[step.entryId]) invalid = true;
         } else if (step.tool === 'cancel_reminder') {
           if (!upcoming.some((item) => item.entryId === step.entryId)) invalid = true;
         }
@@ -257,6 +283,12 @@ ${reminder.draft.title}`;
         if (step.tool === 'create_category') return `${index + 1}. Создать категорию «${step.name}»`;
         if (step.tool === 'rename_category') return `${index + 1}. Переименовать категорию «${step.from}» → «${step.to}»`;
         if (step.tool === 'delete_category') return `${index + 1}. Удалить категорию «${step.name}» (записи сохранятся)`;
+        if (step.tool === 'reschedule_reminder') {
+          const item = db.prepare(`SELECT e.title, r.time_zone AS timeZone FROM reminders r
+            JOIN entries e ON e.id = r.entry_id AND e.owner_id = r.owner_id
+            WHERE r.entry_id = ? AND r.owner_id = ?`).get(step.entryId, owner) as { title: string; timeZone: string } | undefined;
+          return `${index + 1}. Перенести напоминание «${item?.title ?? 'неизвестно'}» на ${formatReminder(step.dueAt, item?.timeZone ?? reminderTimeZone)}`;
+        }
         if (step.tool === 'cancel_reminder') {
           const item = upcoming.find((r) => r.entryId === step.entryId);
           return `${index + 1}. Отменить напоминание «${item?.title ?? 'неизвестно'}»`;
@@ -291,16 +323,76 @@ ${reminder.draft.title}`;
     }
   }
 
-  const takeText = db.transaction((updateId: number, owner: string, text: string, chatId: number, now: number, replyingTo?: number, replyContext?: string) => {
+  const takeText = db.transaction((updateId: number, owner: string, text: string, chatId: number, now: number,
+    replyingTo?: number, replyContext?: string, forwarded = false) => {
     if (!drafts.claim(updateId)) return { action: 'ignore' } as const;
     logConversation(db, owner, 'user', text, replyContext);
     const previous = drafts.get(owner);
+    // An ordinary forwarded message is a reference, not a new note. Keep it
+    // only as dialogue context; the next user message contains the command.
+    if (forwarded) {
+      const draft = drafts.begin(owner, text, undefined, now);
+      draft.state.turns = [];
+      draft.state.originalText = '';
+      draft.state.replyContext = text.slice(0, 600);
+      draft.state.contextOnly = true;
+      drafts.update(owner, draft.revision, draft.state);
+      return { action: 'forward-context', previous } as const;
+    }
+    const previousDecision = previous && getDecision(previous);
+    const priorReschedule = previousDecision?.action === 'plan'
+      ? previousDecision.steps.find((step) => step.tool === 'reschedule_reminder') : undefined;
+    const referenceText = replyContext ?? ((previous?.state.contextOnly || priorReschedule)
+      ? previous?.state.replyContext : undefined);
+    const referenceId = replyingTo ?? (priorReschedule ? previous?.state.replyTelegramMessageId : undefined);
+    const simpleControl = /^(?:да|подтверждаю|сохрани|запиши|нет|отмена|отмени)$/iu.test(text.trim());
+    if (referenceText && !simpleControl && (isRescheduleRequest(text) || Boolean(priorReschedule))) {
+      const reference = resolveReminderReference(db, owner, chatId, referenceId, referenceText);
+      if (reference.kind !== 'match') {
+        return { action: 'context-error', message: reference.kind === 'ambiguous'
+          ? 'Нашёл несколько похожих напоминаний. Уточни, какое нужно перенести.'
+          : 'Не нашёл это напоминание среди твоих записей. Уточни его название.' } as const;
+      }
+      const target = reference.reminder;
+      if (!['pending', 'sent', 'failed'].includes(target.status) || !['inbox', 'active'].includes(target.entryStatus)) {
+        return { action: 'context-error', message: 'Это напоминание уже закрыто или отправляется. Ничего не изменено.' } as const;
+      }
+      const proposalBase = priorReschedule?.tool === 'reschedule_reminder' && priorReschedule.entryId === target.entryId
+        ? { ...target, dueAt: priorReschedule.dueAt } : target;
+      const planned = proposeReschedule(text, now, proposalBase);
+      if (planned.dueAt === undefined) return { action: 'context-error', message: planned.question! } as const;
+      const draft = drafts.begin(owner, text, undefined, now);
+      draft.state.source = 'rules';
+      draft.state.replyContext = referenceText;
+      draft.state.replyTelegramMessageId = referenceId;
+      draft.state.turns[0].decision = {
+        action: 'plan', steps: [{ tool: 'reschedule_reminder', entryId: target.entryId, dueAt: planned.dueAt }],
+      };
+      draft.state.targetReminderVersions = { [target.entryId]: { dueAt: target.dueAt, status: target.status } };
+      draft.state.expiresAt = Date.now() + AGENT_CONFIRM_TTL_MS;
+      drafts.update(owner, draft.revision, draft.state);
+      return { action: 'plan', previous, draft } as const;
+    }
+    if (previous?.state.contextOnly && replyingTo == null) {
+      if (/^(?:отмена|отмени|нет|(?:пока )?не (?:сохраняй|записывай|напоминай))$/iu.test(text.trim())) {
+        drafts.remove(owner, previous.revision);
+        return { action: 'cancel', previous } as const;
+      }
+      if (/^(?:да|подтверждаю|сохрани|запиши)$/iu.test(text.trim())) {
+        return { action: 'context-error', message: 'Напиши, что нужно сделать с пересланным сообщением.' } as const;
+      }
+      const draft = drafts.begin(owner, text, undefined, now);
+      draft.state.replyContext = referenceText;
+      drafts.update(owner, draft.revision, draft.state);
+      return { action: 'plan', previous, draft } as const;
+    }
     if (replyingTo != null && replyingTo !== previous?.messageId) {
       // An old message is context for a NEW plan, never a way to confirm
       // an old callback/revision or accidentally confirm the current draft.
       if (/^(?:да|подтверждаю|сохрани|запиши)$/iu.test(text)) return { action: 'stale' } as const;
       const draft = drafts.begin(owner, text, undefined, now);
-      draft.state.replyContext = replyContext?.slice(0, 600);
+      draft.state.replyContext = referenceText?.slice(0, 600);
+      draft.state.replyTelegramMessageId = replyingTo;
       drafts.update(owner, draft.revision, draft.state);
       return { action: 'plan', previous, draft } as const;
     }
@@ -346,9 +438,15 @@ ${reminder.draft.title}`;
     const relevantReply = replied && (replied.from?.id === ctx.me.id || replied.from?.id === ctx.from.id);
     const result = takeText(ctx.update.update_id, owner, text, ctx.chat.id, ctx.message.date * 1000,
       relevantReply ? replied.message_id : undefined,
-      relevantReply && 'text' in replied ? replied.text : undefined);
+      relevantReply && 'text' in replied ? replied.text : undefined,
+      'forward_origin' in ctx.message && Boolean(ctx.message.forward_origin));
     switch (result.action) {
       case 'ignore': return;
+      case 'forward-context':
+        await clearDraftKeyboard(ctx, result.previous);
+        await ctx.reply('Получил пересланное сообщение. Что сделать с этой записью или напоминанием?');
+        return;
+      case 'context-error': await ctx.reply(result.message); return;
       case 'stale': await ctx.reply('Это сообщение уже не связано с активным черновиком.'); return;
       case 'empty': await ctx.reply('Сейчас нет черновика, готового к сохранению.'); return;
       case 'cancel':
