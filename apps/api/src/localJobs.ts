@@ -1,6 +1,6 @@
 import { randomUUID, randomInt } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
-import { pinPolicy } from './dataPolicy.js';
+import { eligibleContext, pinPolicy } from './dataPolicy.js';
 import { cloudAllowed } from './llmProvider.js';
 
 // Internal transition ledger only. No prompts, payloads or bearer credentials.
@@ -53,6 +53,21 @@ export function localJobs(db: Database, clock = Date.now) {
   function offered(key:Offer, now:number) {
     const r = exact(key);
     return r?.state==='offered' && now<r.untilMs && current(r,now) ? r : undefined;
+  }
+  function cloudPermitted(r:Row) {
+    return r.task==='classifier' && r.cloudEligible===1 &&
+      cloudAllowed(pinPolicy(db,r.owner,{}, {entry:r.target})) &&
+      eligibleContext(db,r.owner,[{id:r.target}],[]);
+  }
+  // The winning commit alone returns a grant. Old cloud rows without
+  // a reservation remain terminal and can never be upgraded or resumed.
+  function closeOffer(key:Offer, reservation:string|null) {
+    return atomic(() => {
+      const now=clock(), r=offered(key,now);
+      if (!r || !cloudPermitted(r)) return false;
+      return db.prepare(`UPDATE local_jobs SET state='cloud',epoch=epoch+1,reservation=?,untilMs=?
+        WHERE job=? AND state='offered'`).run(reservation,Math.min(now+60000,r.deadline),r.job).changes===1;
+    });
   }
   return {
     enqueue(owner:string, task:Job['task'], target:string, deadline:number, policy: 'local-only'|'entry-only' = 'local-only'): Job|undefined {
@@ -126,13 +141,25 @@ export function localJobs(db: Database, clock = Date.now) {
     },
     // Only an authenticated explicit pre-body refusal may call this operation.
     // Only the single entry, without additional context, is eligible in v1.
-    unavailable(key:Offer) {
-      return atomic(() => {
-        const r=offered(key,clock());
-        if (!r || r.cloudEligible!==1 || r.task!=='classifier' || !cloudAllowed(pinPolicy(db,r.owner,{}, {entry:r.target}))) return false;
-        db.prepare("UPDATE local_jobs SET state='cloud',epoch=epoch+1 WHERE job=?").run(r.job);
-        return true;
-      });
+    unavailable(key:Offer) { return closeOffer(key,null); },
+    issueCloudClassifier(offer:Offer) {
+      const reservation=randomUUID();
+      if (!closeOffer(offer,reservation)) return;
+      const key={...offer,epoch:offer.epoch+1,reservation};
+      try {
+        const payload=atomic(() => {
+          const r=exact(key), now=clock();
+          if (!r || r.state!=='cloud' || r.reservation!==reservation || now>=r.untilMs ||
+              !current(r,now) || !cloudPermitted(r)) return;
+          const body=db.prepare(`SELECT original_text text,tags FROM entries WHERE owner_id=? AND id=?
+            AND updated_at=? AND ai_state='pending' AND data_policy='cloud-eligible'
+            AND length(CAST(original_text AS BLOB)) BETWEEN 1 AND 65536`)
+            .get(r.owner,r.target,r.revision) as {text:string;tags:string}|undefined;
+          return body && {key,...body};
+        });
+        if (!payload) this.unknown(key);
+        return payload;
+      } catch (error) { this.unknown(key); throw error; }
     },
     issueClassifier(offer:Offer, reservation:string) {
       if (offer.task!=="classifier") return;
@@ -157,9 +184,10 @@ export function localJobs(db: Database, clock = Date.now) {
         const r=exact(key), now=clock();
         if (!r || !r.reservation || r.reservation!==key.reservation || typeof digest!=='string' || !/^[a-f0-9]{64}$/.test(digest)) return false;
         if (r.state==='completed') return r.receipt===digest ? 'duplicate' : false;
-        if (r.state!=='issued' || now>=r.untilMs || !current(r,now)) return false;
+        if ((r.state!=='issued' && r.state!=='cloud') || now>=r.untilMs || !current(r,now) ||
+            (r.state==='cloud' && (!apply || !cloudPermitted(r)))) return false;
         if (apply && apply()!==1) throw Error('Classification not applied');
-        if (db.prepare("UPDATE local_jobs SET state='completed',receipt=? WHERE job=? AND state='issued'").run(digest,r.job).changes!==1)
+        if (db.prepare("UPDATE local_jobs SET state='completed',receipt=? WHERE job=? AND state=?").run(digest,r.job,r.state).changes!==1)
           throw Error('Receipt not committed');
         return 'completed';
       });
@@ -167,14 +195,14 @@ export function localJobs(db: Database, clock = Date.now) {
     unknown(key:Issued) {
       return atomic(() => {
         const r=exact(key);
-        if (r?.state!=='issued' || r.reservation!==key.reservation) return false;
+        if (!r?.reservation || !['issued','cloud'].includes(r.state) || r.reservation!==key.reservation) return false;
         db.prepare("UPDATE local_jobs SET state='unknown' WHERE job=?").run(r.job);
         return true;
       });
     },
     // Explicit single-writer startup reconciliation, never on opening a second connection.
     recover() {
-      return atomic(() => db.prepare("UPDATE local_jobs SET state='unknown' WHERE state='issued'").run().changes);
+      return atomic(() => db.prepare("UPDATE local_jobs SET state='unknown' WHERE state='issued' OR (state='cloud' AND reservation IS NOT NULL)").run().changes);
     },
     lookup(owner:string, job:string) {
       return db.prepare("SELECT job,owner,task,target,revision,scope,deadline FROM local_jobs WHERE owner=? AND job=?")

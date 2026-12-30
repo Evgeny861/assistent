@@ -240,7 +240,7 @@ configurePolicy(db);
 export type Entry = {
   id: string; owner_id: string; original_text: string; title: string;
   kind: string; project: string; category_id: string | null; status: string; tags: string;
-  ai_state: string; classification_source: Classifier['name'] | null; created_at: string; updated_at: string;
+  ai_state: string; classification_source: Classifier['name'] | 'cloud-mock' | null; created_at: string; updated_at: string;
 };
 const INSERT_SQL = `INSERT INTO entries (id,owner_id,original_text,title,kind,project,status,tags,ai_state,classification_source,created_at,updated_at,category_id,data_policy)
   VALUES (@id,@owner_id,@original_text,@title,@kind,@project,@status,@tags,@ai_state,@classification_source,@created_at,@updated_at,@category_id,CASE WHEN @private THEN 'local-only' ELSE ai_policy(@owner_id) END)`;

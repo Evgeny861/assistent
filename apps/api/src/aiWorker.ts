@@ -1,6 +1,8 @@
 import type { Database } from 'better-sqlite3';
 import type { Routing } from './llmProvider.js';
 import { createHash } from 'node:crypto';
+import { cloudAllowed } from './llmProvider.js';
+import { pinPolicy } from './dataPolicy.js';
 import { isTelegramUserAllowed } from './auth.js';
 import { localJobs, uuid, type Offer, type Issued } from './localJobs.js';
 import { applyClassification, classificationSchema, classifyEntry } from './classifier.js';
@@ -8,6 +10,8 @@ import { applyClassification, classificationSchema, classifyEntry } from './clas
 // Trusted synthetic adapter only. The admission callback sees no entry text.
 export interface TestLocalClassifier {
   owner:string; device:string; boot:string; timeoutMs:number;
+  // Separate synthetic sink. Never pass the local offer, tags or context.
+  cloudMock?(nonce:string, text:string):Promise<{reservation:string; value:unknown}>;
   admit(offer:Readonly<Offer>):Promise<{lease:string; status:'busy'|'unavailable'|'ready'; reservation?:string}>;
   infer(grant:Readonly<Issued>, text:string):Promise<{lease:string; reservation:string; value:unknown}>;
 }
@@ -134,38 +138,52 @@ export class AiWorker {
 
   private async processLocal(row:AiRow, adapter:TestLocalClassifier) {
     const jobs=localJobs(this.db);
-    const {owner,device,boot,timeoutMs}=adapter;
+    const {owner,device,boot,timeoutMs,cloudMock}=adapter;
     const running=this.timer;
     if (!/^[1-9][0-9]*$/.test(owner) || this.route) return;
     const authorized=()=>running!==null && running===this.timer && adapter.owner===owner && owner===row.owner_id &&
-      adapter.device===device && adapter.boot===boot && isTelegramUserAllowed(owner);
+      adapter.cloudMock===cloudMock && adapter.device===device && adapter.boot===boot && isTelegramUserAllowed(owner);
     let issued:Issued|undefined;
     try {
       if (!authorized() || !Number.isInteger(timeoutMs) || timeoutMs<1 || timeoutMs>10000) return;
       const prior=this.db.prepare(`SELECT job FROM local_jobs WHERE owner=? AND task='classifier'
-        AND target=? AND revision=? AND cloudEligible=0`).pluck().get(owner,row.id,row.updated_at) as string|undefined;
-      const job=prior ? jobs.lookup(owner,prior) : jobs.enqueue(owner,'classifier',row.id,Date.now()+3600000);
+        AND target=? AND revision=?`).pluck().get(owner,row.id,row.updated_at) as string|undefined;
+      const job=prior ? jobs.lookup(owner,prior) : jobs.enqueue(owner,'classifier',row.id,Date.now()+3600000,cloudMock?'entry-only':'local-only');
       if (!job || job.revision!==row.updated_at) return;
       const offer=jobs.offer(jobs.refresh(job) ?? job,device,boot);
       if (!offer) return;
       const reply=await bounded(adapter.admit(Object.freeze({...offer})),timeoutMs);
       if (!authorized() || reply.lease!==offer.lease) return;
-      // No cloud path in this slice. Both explicit refusals remain pending.
-      if (reply.status==='busy' || reply.status==='unavailable') {
+      const cloud=reply.status==='unavailable';
+      if (reply.status==='busy' || (cloud && !cloudMock)) {
         jobs.busy(offer,true);
         return;
       }
-      if (reply.status!=='ready' || !reply.reservation) return;
-      const payload=jobs.issueClassifier(offer,reply.reservation);
-      if (!payload?.text) return;
+      if (cloud ? Object.keys(reply).some(k=>k!=='lease' && k!=='status') :
+          reply.status!=='ready' || !reply.reservation) return;
+      const policy:Routing=cloud ? pinPolicy(this.db,owner,{}, {entry:row.id}) : {policy:'local-only'};
+      const payload=cloud ? jobs.issueCloudClassifier(offer) : jobs.issueClassifier(offer,reply.reservation!);
+      if (!payload?.text) {
+        if (cloud) jobs.busy(offer,true); // only if still offered and current
+        return;
+      }
       issued=payload.key;
       if (!authorized() || Buffer.byteLength(payload.text)>65536) return;
-      const answer=await bounded(adapter.infer(Object.freeze({...issued}),payload.text),timeoutMs);
-      if (!authorized() || answer.lease!==issued.lease || answer.reservation!==issued.reservation) return;
-      const parsed=classificationSchema.strict().safeParse(answer.value);
+      let value:unknown;
+      if (cloud) {
+        if (!cloudMock || !cloudAllowed(policy)) return;
+        const answer=await bounded(cloudMock(issued.reservation,payload.text),timeoutMs);
+        if (!authorized() || !cloudAllowed(policy) || answer.reservation!==issued.reservation) return;
+        value=answer.value;
+      } else {
+        const answer=await bounded(adapter.infer(Object.freeze({...issued}),payload.text),timeoutMs);
+        if (!authorized() || answer.lease!==issued.lease || answer.reservation!==issued.reservation) return;
+        value=answer.value;
+      }
+      const parsed=classificationSchema.strict().safeParse(value);
       if (!parsed.success) return;
       const digest=createHash('sha256').update(JSON.stringify(parsed.data)).digest('hex');
-      if (jobs.complete(issued,digest,()=>applyClassification({...row,tags:payload.tags},this.db,parsed.data,'local',true,{policy:'local-only'}))
+      if (jobs.complete(issued,digest,()=>applyClassification({...row,tags:payload.tags},this.db,parsed.data,cloud?'cloud-mock':'local',!cloud,policy))
           ==='completed') issued=undefined;
     } catch {
       // No general retry/failure bookkeeping on this path. The ledger owns recovery.
