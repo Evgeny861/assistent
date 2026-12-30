@@ -1,0 +1,123 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { mkdtempSync, rmSync } from 'node:fs';
+import Database from 'better-sqlite3';
+import { localJobs } from '../src/localJobs.js';
+import { configurePolicy } from '../src/dataPolicy.js';
+
+test('migration 13: single issuance and recovery with independent SQLite connections', async t => {
+  const dir=mkdtempSync(join(tmpdir(),'ledger-'));
+  const path=join(dir,'test.db');
+  process.env.DB_PATH=path;
+  process.env.AI_CLOUD_OWNER_ID='11';
+  process.env.AI_PROVIDER_POLICY='auto';
+  process.env.GEMINI_API_KEY='synthetic';
+  const { db, addEntry, closeDb }=await import('../src/db.js');
+  const open=()=>{
+    const conn=new Database(path);
+    configurePolicy(conn);
+    return conn;
+  };
+  let peer=open();
+  t.after(()=>{ closeDb(); peer.close(); rmSync(dir,{recursive:true,force:true}); });
+  let now=1000;
+  const a=localJobs(db,()=>now);
+  let b=localJobs(peer,()=>now);
+  const device=randomUUID(), boot=randomUUID(), receipt='a'.repeat(64);
+  function enqueue(privateOnly=false) {
+    const entry=addEntry('11','synthetic-private-payload',db,undefined,privateOnly);
+    const key=a.enqueue('11','classifier',entry.id,now+300000,'entry-only')!;
+    assert.ok(key);
+    assert.equal(b.enqueue('11','classifier',entry.id,now+400000),undefined);
+    assert.equal(b.enqueue('22','classifier',entry.id,now+300000),undefined);
+    return key;
+  }
+  const job=enqueue();
+  const first=a.offer(job,device,boot)!;
+  assert.equal(b.offer(job,device,boot),undefined);
+  assert.equal(b.busy(first),true);
+  assert.equal(a.state(job),'deferred');
+  assert.equal(a.unavailable(first),false);
+  assert.equal(a.issue(first,randomUUID()),undefined);
+  peer.close();
+  peer=open();
+  b=localJobs(peer,()=>now);
+  assert.equal(b.lookup('22',job.job),undefined);
+  const restored=b.lookup('11',job.job)!;
+  assert.deepEqual(restored,job);
+  assert.equal(b.offer(restored,device,boot),undefined);
+  now+=35000;
+  const second=b.offer(restored,device,boot)!;
+  assert.equal(second.epoch,first.epoch+1);
+  assert.equal(a.issue(first,randomUUID()),undefined);
+  for (const change of [{owner:'22'},{scope:0},{revision:'old'},{device:randomUUID()},
+    {boot:randomUUID()},{lease:randomUUID()},{epoch:first.epoch},{deadline:now+1}])
+    assert.equal(a.issue({...second,...change},randomUUID()),undefined);
+  assert.throws(db.transaction(()=>a.issue(second,randomUUID())),/independent commit/);
+  const issued=a.issue(second,randomUUID())!;
+  assert.ok(issued);
+  assert.equal(b.issue(second,randomUUID()),undefined);
+  assert.equal(b.busy(second),false);
+  assert.equal(b.unavailable(second),false);
+  assert.equal(b.complete({...issued,reservation:randomUUID()},receipt),false);
+  assert.equal(b.complete({...issued,lease:first.lease},receipt),false);
+  assert.equal(b.complete(issued,receipt),'completed');
+  assert.equal(a.complete(issued,receipt),'duplicate');
+  assert.equal(a.complete(issued,'b'.repeat(64)),false);
+  assert.equal(a.unknown(issued),false);
+
+  const cloud=enqueue();
+  const refused=a.offer(cloud,device,boot)!;
+  process.env.AI_PROVIDER_POLICY='local-only';
+  assert.equal(a.unavailable(refused),false);
+  process.env.AI_PROVIDER_POLICY='auto';
+  assert.equal(b.unavailable(refused),true);
+  assert.equal(a.unavailable(refused),false);
+  assert.equal(a.issue(refused,randomUUID()),undefined);
+  assert.equal(a.state(cloud),'cloud');
+
+  process.env.AI_PROVIDER_POLICY='local-only';
+  const denied=enqueue();
+  process.env.AI_PROVIDER_POLICY='auto';
+  assert.equal(a.unavailable(a.offer(denied,device,boot)!),false);
+  const restricted=enqueue(true);
+  const privateOffer=a.offer(restricted,device,boot)!;
+  assert.equal(b.unavailable(privateOffer),false);
+  now+=10000;
+  assert.equal(a.issue(privateOffer,randomUUID()),undefined);
+  const fresh=a.offer(restricted,device,boot)!;
+  const lost=a.issue(fresh,randomUUID())!;
+  now+=60000;
+  assert.equal(b.complete(lost,receipt),false);
+  assert.equal(b.unknown(lost),true);
+  assert.equal(a.offer(restricted,device,boot),undefined);
+
+  const stale=enqueue();
+  const changed=a.issue(a.offer(stale,device,boot)!,randomUUID())!;
+  peer.prepare("UPDATE entries SET title='changed' WHERE id=?").run(stale.target);
+  assert.equal(a.complete(changed,receipt),false);
+  assert.equal(b.unknown(changed),true);
+
+  const { telegramDrafts }=await import('../src/telegramDrafts.js');
+  const draft=telegramDrafts(db).begin('11','synthetic-private-payload');
+  const planner=a.enqueue('11','planner',draft.revision,now+300000)!;
+  const offer=b.offer(planner,device,boot)!;
+  assert.equal(a.unavailable(offer),false);
+  const crash=b.issue(offer,randomUUID())!;
+  peer.close();
+  closeDb();
+  peer=open();
+  b=localJobs(peer,()=>now);
+  assert.equal(b.state(planner),'issued');
+  assert.equal(b.recover(),1);
+  assert.equal(b.recover(),0);
+  assert.equal(b.state(planner),'unknown');
+  assert.equal(b.complete(crash,receipt),false);
+  assert.equal(b.offer(planner,device,randomUUID()),undefined);
+  assert.equal(b.enqueue('11','planner',draft.revision,now+400000),undefined);
+  assert.equal(b.unavailable(offer),false);
+  assert.doesNotMatch(JSON.stringify(peer.prepare('SELECT * FROM local_jobs').all()),/synthetic-private-payload/);
+});

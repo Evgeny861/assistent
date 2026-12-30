@@ -1,3 +1,4 @@
+import { localJobSchema } from './localJobs.js';
 import { configurePolicy, migratePolicy } from './dataPolicy.js';
 import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
@@ -212,6 +213,7 @@ const migrations: Migration[] = [
     `),
   },
   { version: 12, up: () => migratePolicy(db) },
+  { version: 13, up: () => db.exec(localJobSchema) },
 ];
 function migrate() {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
