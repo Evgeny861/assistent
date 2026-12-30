@@ -1,5 +1,6 @@
 import { Bot, Context, InlineKeyboard } from 'grammy';
 import type { Database } from 'better-sqlite3';
+import type { Routing } from './llmProvider.js';
 import { directSave, planConversation } from './conversation.js';
 import { getExistingProjects, projectAllowlist } from './classifier.js';
 import { getDecision, TelegramDraft, telegramDrafts } from './telegramDrafts.js';
@@ -25,11 +26,12 @@ export interface TelegramBotOptions {
   webOrigin?: string;
   /** Override the Telegram API root URL (tests only; defaults to https://api.telegram.org). */
   apiBaseURL?: string;
+  routing?: Routing;
 }
 
 // Single-instance bot. SQLite tracks text updates and the current draft revision,
 // so a redelivery or an old button cannot confirm a draft twice.
-export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL }: TelegramBotOptions): Bot {
+export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL, routing }: TelegramBotOptions): Bot {
   const bot = apiBaseURL
     ? new Bot(token, { client: { apiRoot: apiBaseURL } })
     : new Bot(token);
@@ -213,7 +215,7 @@ ${reminder.draft.title}`;
     // reaching the LLM. Never allow the LLM to override their target/time.
     const state = draft.state.targetReminderVersions && draft.state.source === 'rules'
       ? draft.state
-      : await planConversation(draft.state, projects, reminderTimeZone, candidates, upcoming);
+      : await planConversation(draft.state, projects, reminderTimeZone, candidates, upcoming, routing);
     const planned = state.turns.at(-1)?.decision;
     if (planned?.action === 'update_entry') {
       const target = candidates.find((c) => c.id === planned.entryId);

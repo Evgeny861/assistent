@@ -89,8 +89,8 @@ type TelegramRequest = {
 };
 
 async function waitFor(check: () => boolean, description: string) {
-  const deadline = Date.now() + 5000;
-  while (!check() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  const deadline = performance.now() + 5000;
+  while (!check() && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(check(), description);
 }
 
@@ -561,6 +561,9 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   const saved = addEntry('111', 'Проверить фильтр под мойкой', db, { classification: {
     title: 'Проверить фильтр под мойкой', kind: 'task', project: 'Дом', tags: [], confidence: 1,
   }, source: 'rules' });
+  // Anchor the Wednesday/Thursday reminder scenarios on Monday. Keep real
+  // polling timers and a monotonic waitFor deadline independent of mock Date.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-16T09:00:00Z') });
   const beforeLinkCount = entries().length;
   const quotedSearch = privateText(124, 111, 'Поставь для этой записи напоминание на среду на 11', 90007);
   (quotedSearch.message as Record<string, unknown>).reply_to_message = {
@@ -687,6 +690,31 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   const selected = calls.find((call) => call.text?.startsWith('Выбрана запись'))!;
   assert.deepEqual(db.prepare('SELECT entry_id FROM telegram_search_results WHERE chat_id = ? AND message_id = ?')
     .get(111, selected.message_id), { entry_id: geyserCopy.id });
+
+  // The same Telegram handlers must still require an explicit confirmation
+  // and reject a duplicate even when a local proposal is immediately ready.
+  await bot.stop();
+  let proposals = 0;
+  bot = startTelegramBot({ token: BOT_TOKEN, db, log, apiBaseURL: `http://127.0.0.1:${mockPort}`,
+    routing: { policy: 'local-only', local: async () => {
+      proposals++;
+      return { status: 'ok', value: { newTopic: true, reasoning: 'private-sentinel',
+        decision: { action: 'draft', classification: { title: 'Локальная проверка', kind: 'idea', confidence: 1 } } } };
+    } },
+  });
+  const count = entries().length;
+  const index = draftMessages().length;
+  queue.push(privateText(140, 111, 'Локальная проверка'));
+  const localDraft = await nextDraft(index);
+  assert.equal(entries().length, count);
+  assert.doesNotMatch(JSON.stringify(db.prepare('SELECT state FROM telegram_drafts').all()), /private-sentinel/);
+  const confirm = menu(localDraft)[0].callback_data;
+  queue.push(press(141, 111, localDraft.message_id, confirm), press(142, 111, localDraft.message_id, confirm));
+  await waitFor(() => calls.some(call => call.callback_query_id === '142'), 'duplicate processed');
+  assert.equal(proposals, 1);
+  assert.equal(entries().length, count + 1);
+  assert.equal((entries().at(-1) as { classification_source: string }).classification_source, 'local');
+  assert.doesNotMatch(JSON.stringify(calls), /private-sentinel/);
 
 });
 
