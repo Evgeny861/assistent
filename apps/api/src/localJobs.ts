@@ -20,7 +20,7 @@ type Job = { job:string; owner:string; task:'classifier'|'planner'; target:strin
   revision:string; scope:number; deadline:number };
 type Offer = Job & { epoch:number; lease:string; device:string; boot:string };
 type Issued = Offer & { reservation:string };
-type Row = Issued & { cloudEligible:number; state:string; untilMs:number; retries:number; receipt:string|null };
+type Row = Omit<Issued, "reservation"> & { reservation:string|null; cloudEligible:number; state:string; untilMs:number; retries:number; receipt:string|null };
 const uuid = (s:string) => typeof s === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(s);
 
 export function localJobs(db: Database, clock = Date.now) {
@@ -67,6 +67,26 @@ export function localJobs(db: Database, clock = Date.now) {
           VALUES(@job,@owner,@task,@target,@revision,@scope,@deadline,@cloudEligible)
           ON CONFLICT(owner,task,target,revision) DO NOTHING`).run({...key,cloudEligible});
         return added.changes ? key : undefined;
+      });
+    },
+    // Revalidate only an unissued logical revision. Never extend the deadline
+    // or reuse a previously offered lease, even on the same device.
+    refresh(key:Job): Job|undefined {
+      return atomic(() => {
+        const r=match(key);
+        if (!r || !['pending','deferred','offered'].includes(r.state) ||
+            r.reservation!==null || r.receipt!==null || clock()>=r.deadline) return;
+        const src=source(r.owner,r.task,r.target);
+        if (!src || src.revision!==r.revision || !Number.isSafeInteger(src.scope) || src.scope<=r.scope) return;
+        const cloudEligible=Number(r.cloudEligible===1 && r.task==='classifier' &&
+          cloudAllowed(pinPolicy(db,r.owner,{}, {entry:r.target})));
+        db.prepare(`UPDATE local_jobs SET scope=?,cloudEligible=?,epoch=epoch+1,
+          lease=NULL,device=NULL,boot=NULL,
+          state=CASE WHEN state='deferred' THEN 'deferred' ELSE 'pending' END,
+          untilMs=CASE WHEN state='deferred' THEN untilMs ELSE 0 END
+          WHERE job=?`).run(src.scope,cloudEligible,r.job);
+        return {job:r.job,owner:r.owner,task:r.task,target:r.target,
+          revision:r.revision,scope:src.scope,deadline:r.deadline};
       });
     },
     offer(key:Job, device:string, boot:string): Offer|undefined {

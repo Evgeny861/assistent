@@ -35,6 +35,52 @@ test('migration 13: single issuance and recovery with independent SQLite connect
     assert.equal(b.enqueue('22','classifier',entry.id,now+300000),undefined);
     return key;
   }
+  const original=enqueue();
+  const old=a.offer(original,device,boot)!;
+  addEntry('11','unrelated',peer);
+  assert.equal(a.issue(old,randomUUID()),undefined);
+  assert.equal(b.unavailable(old),false);
+  assert.equal(a.enqueue('11','classifier',original.target,original.deadline),undefined);
+  peer.close();
+  peer=open();
+  b=localJobs(peer,()=>now);
+  assert.equal(b.refresh({...original,owner:'22'}),undefined);
+  assert.equal(b.refresh({...original,deadline:original.deadline+1}),undefined);
+  const refreshed=b.refresh(original)!;
+  assert.equal(refreshed.job,original.job);
+  assert.equal(refreshed.deadline,original.deadline);
+  assert.ok(refreshed.scope>original.scope);
+  assert.equal(a.refresh(original),undefined);
+  const replacement=a.offer(refreshed,device,boot)!;
+  assert.notEqual(replacement.lease,old.lease);
+  assert.equal(b.issue(old,randomUUID()),undefined);
+  assert.equal(b.unavailable(old),false);
+  const grant=b.issue(replacement,randomUUID())!;
+  assert.ok(grant);
+  assert.equal(a.issue(replacement,randomUUID()),undefined);
+  addEntry('11','unrelated',peer);
+  assert.equal(a.refresh(refreshed),undefined);
+  assert.equal(a.unknown(grant),true);
+  assert.equal(b.refresh(refreshed),undefined);
+
+  const delayed=enqueue();
+  const busy=a.offer(delayed,device,boot)!;
+  assert.equal(a.busy(busy),true);
+  addEntry('11','unrelated',db);
+  const waiting=b.refresh(delayed)!;
+  assert.equal(a.state(waiting),'deferred');
+  assert.equal(a.offer(waiting,device,boot),undefined);
+  now+=35000;
+  assert.ok(a.offer(waiting,device,boot));
+
+  const revoked=enqueue();
+  peer.prepare("UPDATE entries SET data_policy='local-only' WHERE id=?").run(revoked.target);
+  const tightened=a.refresh(revoked)!;
+  const privateLease=b.offer(tightened,device,boot)!;
+  assert.equal(a.unavailable(privateLease),false);
+  peer.prepare("UPDATE entries SET updated_at='changed' WHERE id=?").run(revoked.target);
+  assert.equal(a.refresh(tightened),undefined);
+
   const job=enqueue();
   const first=a.offer(job,device,boot)!;
   assert.equal(b.offer(job,device,boot),undefined);
@@ -70,6 +116,7 @@ test('migration 13: single issuance and recovery with independent SQLite connect
   assert.equal(a.unknown(issued),false);
 
   const cloud=enqueue();
+  assert.equal(b.refresh(job),undefined);
   const refused=a.offer(cloud,device,boot)!;
   process.env.AI_PROVIDER_POLICY='local-only';
   assert.equal(a.unavailable(refused),false);
@@ -84,6 +131,7 @@ test('migration 13: single issuance and recovery with independent SQLite connect
   process.env.AI_PROVIDER_POLICY='auto';
   assert.equal(a.unavailable(a.offer(denied,device,boot)!),false);
   const restricted=enqueue(true);
+  assert.equal(a.refresh(cloud),undefined);
   const privateOffer=a.offer(restricted,device,boot)!;
   assert.equal(b.unavailable(privateOffer),false);
   now+=10000;
