@@ -133,7 +133,7 @@ export async function classifyEntry(entry: { id: string; owner_id: string; origi
 // Synchronous so the ledger can include the same manual-field and category
 // safeguards in the receipt transaction.
 export function applyClassification(entry: {id:string; owner_id:string; updated_at:string; tags:string},
-  db:Database, result:Classification, source:Source, restricted:boolean, pinned:Routing) {
+  db:Database, result:Classification, source:Source|'cloud-mock', restricted:boolean, pinned:Routing) {
     // The AI cannot create arbitrary categories in the background. It can
     // select existing categories; configured allowlist values are explicitly approved.
     const wanted = result.project;
@@ -145,7 +145,7 @@ export function applyClassification(entry: {id:string; owner_id:string; updated_
         FROM entries WHERE id = ? AND owner_id = ?`).get(entry.id, entry.owner_id) as {
         ai_state: string; updated_at: string; manual_fields: string; project: string; category_id: string | null;
       } | undefined;
-      if ((source === 'gemini' && !pinned.permitted?.()) || !fresh || fresh.ai_state !== 'pending' || fresh.updated_at !== entry.updated_at) return 0;
+      if (((source === 'gemini' || source === 'cloud-mock') && !pinned.permitted?.()) || !fresh || fresh.ai_state !== 'pending' || fresh.updated_at !== entry.updated_at) return 0;
       const manual = JSON.parse(fresh.manual_fields) as Record<string, boolean>;
       let category = wanted ? findCategory(db, entry.owner_id, wanted) : undefined;
       if (!category && wanted && approvedByConfig && validCategoryName(wanted) && !manual.project && !manual.category_id) {
