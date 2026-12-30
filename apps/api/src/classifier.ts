@@ -1,5 +1,5 @@
 import type { Database } from 'better-sqlite3';
-import { pinPolicy } from './dataPolicy.js';
+import { deriving, eligibleProjects, pinPolicy } from './dataPolicy.js';
 import { generateJson, type Routing, type Source } from './llmProvider.js';
 import { z } from 'zod';
 import { categoryKey, ensureCategory, findCategory, listCategories, validCategoryName } from './categories.js';
@@ -115,10 +115,11 @@ function projectKey(name: string): string {
 export async function classifyEntry(entry: { id: string; owner_id: string; original_text: string; title: string; kind: string; project: string; tags: string; ai_state: string; updated_at: string }, db: Database, route?: Routing): Promise<'done' | 'skipped' | 'failed'> {
   if (entry.ai_state !== 'pending') return 'skipped';
   try {
-    const pinned = pinPolicy(db, entry.owner_id, route);
+    const pinned = pinPolicy(db, entry.owner_id, route, { entry: entry.id });
     if (!db.prepare(`SELECT 1 FROM entries WHERE owner_id=? AND id=? AND original_text=?
       AND updated_at=? AND ai_state='pending'`).get(entry.owner_id, entry.id, entry.original_text, entry.updated_at)) return 'skipped';
-    const existingProjects = getExistingProjects(db, entry.owner_id);
+    const eligible = pinned.permitted?.() === true && !route?.policy;
+    const existingProjects = eligible ? eligibleProjects(db, entry.owner_id) : getExistingProjects(db, entry.owner_id);
     const classified = await classifyNote(entry.original_text, existingProjects, pinned);
     if (!classified) return 'failed';
     const { value: result, source } = classified;
@@ -128,7 +129,7 @@ export async function classifyEntry(entry: { id: string; owner_id: string; origi
     const approvedByConfig = wanted && projectAllowlist.some((a) => categoryKey(a) === categoryKey(wanted));
     const now = new Date().toISOString();
     const tags = result.tags.length ? JSON.stringify(result.tags) : entry.tags;
-    const applied = db.transaction(() => {
+    const applied = deriving(db, entry.owner_id, !eligible, () => db.transaction(() => {
       const fresh = db.prepare(`SELECT ai_state, updated_at, manual_fields, project, category_id
         FROM entries WHERE id = ? AND owner_id = ?`).get(entry.id, entry.owner_id) as {
         ai_state: string; updated_at: string; manual_fields: string; project: string; category_id: string | null;
@@ -153,7 +154,7 @@ export async function classifyEntry(entry: { id: string; owner_id: string; origi
       `).run(result.title, result.kind, chosen?.name ?? fresh.project, chosen?.id ?? fresh.category_id,
         tags, Number(route?.policy === 'local-only'), source, now, entry.id, entry.owner_id, entry.updated_at);
       return res.changes;
-    })();
+    })());
     return applied > 0 ? 'done' : 'skipped';
   } catch {
     return 'failed'; // fail-open: entry stays pending, original text untouched

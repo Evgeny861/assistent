@@ -1,3 +1,4 @@
+import { deriving } from './dataPolicy.js';
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import { findCategory, ensureCategory } from './categories.js';
@@ -37,7 +38,15 @@ export function telegramDrafts(db: Database, privateOnly = false) {
       replyContext: previous?.state.replyContext,
       replyTelegramMessageId: previous?.state.replyTelegramMessageId,
     };
-    replace.run(owner, revision, JSON.stringify(state), Number(privateOnly), owner);
+    db.transaction(() => {
+      if (!previous) db.prepare("DELETE FROM telegram_drafts WHERE owner_id=?").run(owner);
+      else {
+        const current = get(owner);
+        if (current?.revision !== previous.revision || JSON.stringify(current.state) !== JSON.stringify(previous.state))
+          throw new Error('Stale draft');
+      }
+      replace.run(owner, revision, JSON.stringify(state), Number(privateOnly), owner);
+    })();
     return { revision, state, messageId: null };
   }
 
@@ -122,12 +131,18 @@ export function telegramDrafts(db: Database, privateOnly = false) {
     return { expired: false, linked: false, title, dueAt, timeZone } as const;
   });
 
+  function guarded<A extends unknown[], T>(write: (owner: string, revision: string, ...args: A) => T) {
+    return db.transaction((owner: string, revision: string, ...args: A) => {
+      const allowed = db.prepare("SELECT 1 FROM telegram_drafts WHERE owner_id=? AND revision=? AND data_policy='cloud-eligible'").get(owner,revision);
+      return deriving(db,owner,!allowed,() => write(owner,revision,...args));
+    });
+  }
   return {
     get,
     begin,
-    confirm,
-    confirmAction,
-    confirmReminder,
+    confirm: guarded(confirm),
+    confirmAction: guarded(confirmAction),
+    confirmReminder: guarded(confirmReminder),
     claim: (id: number) => claimUpdate.run(id, new Date().toISOString()).changes === 1,
     update: (owner: string, revision: string, state: ConversationState) => update.run(JSON.stringify(state), owner, revision).changes === 1,
     attach: (owner: string, revision: string, messageId: number) => attach.run(messageId, owner, revision).changes === 1,

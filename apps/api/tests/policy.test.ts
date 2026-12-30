@@ -26,7 +26,7 @@ test('migration preserves legacy content, denies every unknown dependency', () =
   db.close();
 });
 
-test('real captures, worker and planner enforce sticky scope across edits and reopen', async t => {
+test('real captures, worker and planner isolate private rows across edits and reopen', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'policy-'));
   process.env.DB_PATH = join(dir,'test.db');
   process.env.GEMINI_API_KEY = 'synthetic';
@@ -53,19 +53,37 @@ test('real captures, worker and planner enforce sticky scope across edits and re
   assert.equal(await classifyEntry(a,db),'done');
   assert.equal(calls.length,1);
   assert.doesNotMatch(calls[0],/other-private/);
-  const pinned = pinPolicy(db,'11');
-  const pending = addEntry('11','second');
+  const pinned = pinPolicy(db,'11',{}, {entry:a.id});
+  assert.equal(pinned.permitted!(),true);
+  db.prepare("INSERT INTO categories(id,owner_id,name,normalized_name,created_at) VALUES ('x','11','legacy-category','legacy-category','now')").run();
   assert.equal(pinned.permitted!(),false);
-  const before = pinPolicy(db,'11');
+  const before = pinPolicy(db,'11',{}, {entry:a.id});
   const privateEntry = addEntry('11','private',db,undefined,true);
   assert.equal(policy.get(privateEntry.id),'local-only');
+  await classifyEntry(privateEntry,db);
+  assert.equal(calls.length,1);
   db.prepare('DELETE FROM entries WHERE id=?').run(privateEntry.id);
   assert.equal(before.permitted!(),false);
-  await classifyEntry(pending,db);
+
   const state = {originalText:'secret',turns:[{text:'secret'}]};
   await planConversation(state,['private-category'],'UTC',[],[],pinPolicy(db,'11'));
   assert.equal(calls.length,1);
-  assert.equal(policy.get(pending.id),'local-only');
+  const { telegramDrafts } = await import('../src/telegramDrafts.js');
+  const drafts = telegramDrafts(db);
+  const d = drafts.begin('11','mixed');
+  d.state.replyContext = 'private-quote';
+  d.state.source = 'rules';
+  d.state.turns[0].decision = {action:'draft',classification:{title:'derived',project:'derived-category',kind:'note',confidence:1,tags:[]}};
+  drafts.update('11',d.revision,d.state);
+  const route = pinPolicy(db,'11',{}, {revision:d.revision});
+  assert.equal(route.permitted!(),false);
+  await planConversation(d.state,[],'UTC',[],[],route);
+  const derived = drafts.confirm('11',d.revision)!;
+  assert.equal(policy.get(derived.id),'local-only');
+  assert.equal(db.prepare("SELECT data_policy FROM categories WHERE name='derived-category'").pluck().get(),'local-only');
+  assert.equal(drafts.confirm('11',d.revision),undefined);
+  const pending = addEntry('11','second');
+  assert.equal(policy.get(pending.id),'cloud-eligible');
   process.env.AI_CLOUD_OWNER_ID = '33';
   const c = addEntry('33','before');
   process.env.AI_PROVIDER_POLICY = 'local-only';
@@ -76,6 +94,22 @@ test('real captures, worker and planner enforce sticky scope across edits and re
   const reopened = new Database(process.env.DB_PATH);
   configurePolicy(reopened);
   try {
+    process.env.AI_CLOUD_OWNER_ID = '11';
+    assert.equal(await classifyEntry(pending,reopened),'done');
+    assert.equal(calls.length,2);
+    assert.match(calls[1],/second/);
+    assert.doesNotMatch(calls.join(''),/private|mixed|derived|legacy-category/);
+    assert.equal(pinPolicy(reopened,'11',{}, {entry:derived.id}).permitted!(),false);
+    assert.equal(pinPolicy(reopened,'11',{}, {entry:b.id}).permitted!(),false);
+    const third = addEntry('11','third',reopened);
+    const mixed = addEntry('11','private-other',reopened,undefined,true);
+    await classifyEntry(third,reopened);
+    assert.equal(calls.length,3);
+    assert.doesNotMatch(calls[2],/private|derived|legacy-category/);
+    const current = pinPolicy(reopened,'11',{}, {entry:third.id});
+    assert.equal(current.permitted!(),true);
+    reopened.prepare('DELETE FROM entries WHERE id=?').run(mixed.id);
+    assert.equal(current.permitted!(),false);
     for (const owner of ['11','22','33']) {
       process.env.AI_CLOUD_OWNER_ID = owner;
       assert.equal(pinPolicy(reopened,owner).permitted!(),false);

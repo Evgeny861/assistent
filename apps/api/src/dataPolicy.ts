@@ -35,17 +35,62 @@ export function configurePolicy(db: Database) {
         ![undefined,'auto'].includes(process.env.AI_PROVIDER_POLICY)) return 'local-only';
     return 'cloud-eligible';
   });
-  // Connection-local restriction also covers edits, confirmation and derived writes.
-  for (const table of inputs) for (const event of ['INSERT', 'UPDATE']) db.exec(`CREATE TEMP TRIGGER tighten_${table}_${event}
-    AFTER ${event} ON main.${table} WHEN NEW.data_policy='cloud-eligible'
-    AND (ai_policy(NEW.owner_id)='local-only' OR EXISTS (SELECT 1 FROM ai_scope WHERE owner_id=NEW.owner_id AND blocked=1))
-    BEGIN UPDATE ${table} SET data_policy='local-only' WHERE rowid=NEW.rowid; END;`);
+  db.exec('CREATE TEMP TABLE private_derivation(owner_id TEXT PRIMARY KEY)');
+  for (const table of inputs) {
+    const dependency = table === 'entries'
+      ? "NEW.category_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM categories WHERE id=NEW.category_id AND owner_id=NEW.owner_id AND data_policy='cloud-eligible')"
+      : table === 'telegram_drafts'
+        ? `json_type(NEW.state,'$.replyContext') IS NOT NULL OR
+          (json_type(NEW.state,'$.targetEntry') IS NOT NULL AND NOT EXISTS
+            (SELECT 1 FROM entries WHERE id=json_extract(NEW.state,'$.targetEntry.id')
+              AND owner_id=NEW.owner_id AND data_policy='cloud-eligible'))`
+        : table === 'reminders' || table === 'telegram_search_results'
+          ? "NOT EXISTS (SELECT 1 FROM entries WHERE id=NEW.entry_id AND owner_id=NEW.owner_id AND data_policy='cloud-eligible')"
+          : '0';
+    for (const event of ['INSERT', 'UPDATE']) db.exec(`CREATE TEMP TRIGGER tighten_${table}_${event}
+      AFTER ${event} ON main.${table} WHEN NEW.data_policy='cloud-eligible'
+      AND (ai_policy(NEW.owner_id)='local-only' OR (${dependency})
+        OR EXISTS (SELECT 1 FROM private_derivation WHERE owner_id=NEW.owner_id))
+      BEGIN UPDATE ${table} SET data_policy='local-only' WHERE rowid=NEW.rowid; END;`);
+  }
 }
 
-// Pin before gathering context. Even delete + reinsert changes the epoch.
-export function pinPolicy(db: Database, owner: string, route: Routing = {}): Routing {
-  const read = db.prepare("SELECT epoch FROM ai_scope WHERE owner_id=? AND blocked=0 AND ai_policy(owner_id)='cloud-eligible'").pluck();
-  const epoch = read.get(owner);
+// Synchronous only. Enclose confirmation and its derived writes in the same transaction.
+export function deriving<T>(db: Database, owner: string, restricted: boolean, write: () => T): T {
+  if (!restricted) return write();
+  return db.transaction(() => {
+    db.prepare('INSERT INTO private_derivation VALUES (?)').run(owner);
+    try { return write(); }
+    finally { db.prepare('DELETE FROM private_derivation WHERE owner_id=?').run(owner); }
+  })();
+}
+
+type Target = { entry: string } | { revision: string };
+
+// The owner epoch detects every intervening mutation, including deletion and
+// reinsertion. The old aggregate blocked bit is not an input to authorization.
+export function pinPolicy(db: Database, owner: string, route: Routing = {}, target?: Target): Routing {
+  if (!target) return { ...route, permitted: () => false };
+  const [table, column, key] = 'entry' in target
+    ? ['entries','id',target.entry] : ['telegram_drafts','revision',target.revision];
+  const read = db.prepare(`SELECT s.epoch FROM ai_scope s JOIN ${table} t ON t.owner_id=s.owner_id
+    WHERE s.owner_id=? AND t.${column}=? AND t.data_policy='cloud-eligible'
+      AND ai_policy(s.owner_id)='cloud-eligible'`).pluck();
+  const epoch = read.get(owner,key);
   return { ...route, permitted: () => Number.isSafeInteger(epoch) &&
-    (!route.permitted || route.permitted() === true) && read.get(owner) === epoch };
+    (!route.permitted || route.permitted() === true) && read.get(owner,key) === epoch };
+}
+
+export function eligibleProjects(db: Database, owner: string) {
+  return db.prepare(`SELECT name FROM categories WHERE owner_id=? AND data_policy='cloud-eligible'
+    ORDER BY name COLLATE NOCASE`).pluck().all(owner) as string[];
+}
+
+export function eligibleContext(db: Database, owner: string, entries: { id: string }[], reminders: { entryId: string }[]) {
+  const entry = db.prepare(`SELECT 1 FROM entries e WHERE e.owner_id=? AND e.id=? AND e.data_policy='cloud-eligible'
+    AND (e.category_id IS NULL OR EXISTS (SELECT 1 FROM categories c WHERE c.id=e.category_id
+      AND c.owner_id=e.owner_id AND c.data_policy='cloud-eligible'))`);
+  const reminder = db.prepare("SELECT 1 FROM reminders WHERE owner_id=? AND entry_id=? AND data_policy='cloud-eligible'");
+  return entries.every(row => entry.get(owner,row.id)) &&
+    reminders.every(row => entry.get(owner,row.entryId) && reminder.get(owner,row.entryId));
 }
