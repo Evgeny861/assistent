@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import type { Routing } from './llmProvider.js';
 import { classifyEntry } from './classifier.js';
 
 const DEFAULTS = { pollMs: 5_000, maxAttempts: 5, concurrency: 2 };
@@ -17,7 +18,7 @@ export class AiWorker {
   private timer: ReturnType<typeof setInterval> | null = null;
   private opts: Required<typeof DEFAULTS>;
 
-  constructor(private db: Database, opts: Partial<typeof DEFAULTS> = {}) {
+  constructor(private db: Database, opts: Partial<typeof DEFAULTS> = {}, private readonly route?: Routing) {
     this.opts = { ...DEFAULTS, ...opts };
   }
 
@@ -66,7 +67,7 @@ export class AiWorker {
 
   private async process(row: AiRow): Promise<void> {
     try {
-      const outcome = await classifyEntry(row, this.db);
+      const outcome = await classifyEntry(row, this.db, this.route);
       if (outcome === 'failed') {
         const attempts = row.ai_attempts + 1;
         if (attempts >= this.opts.maxAttempts) {

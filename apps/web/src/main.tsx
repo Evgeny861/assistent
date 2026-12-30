@@ -5,7 +5,7 @@ import './style.css';
 
 type Entry = {
   id: string; original_text: string; title: string; kind: string;
-  project: string; category_id: string | null; status: string; tags: string[]; ai_state: string; classification_source: 'gemini' | 'rules' | null; created_at: string;
+  project: string; category_id: string | null; status: string; tags: string[]; ai_state: string; classification_source: 'local' | 'gemini' | 'rules' | null; created_at: string;
   reminder_due_at?: number | null;
   reminder_time_zone?: string | null;
   reminder_status?: keyof typeof REMINDER_LABELS | null;
@@ -73,7 +73,7 @@ function Card({ x, categories, onChanged, onDelete }: { x: Entry; categories: Ca
       timeZone: x.reminder_time_zone, dateStyle: 'short', timeStyle: 'short',
     }).format(x.reminder_due_at) + ' (' + (x.reminder_time_zone === 'Europe/Moscow' ? 'МСК' : x.reminder_time_zone) + ')'
     : null;
-  const labels = { gemini: 'Разобрано Gemini', rules: 'Разобрано по правилам' };
+  const labels = { local: 'Разобрано локально', gemini: 'Разобрано Gemini', rules: 'Разобрано по правилам' };
   return (
     <article className="entry">
       <div className="entryhead">

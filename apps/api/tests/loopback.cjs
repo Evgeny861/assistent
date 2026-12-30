@@ -11,3 +11,7 @@ Socket.prototype.connect = function (...args) {
   }
   return connect.apply(this, args);
 };
+
+// spawn(process.execPath, ...) does not inherit execArgv. Pass the same
+// preload to the API and backup children, even when their cwd changes.
+process.env.NODE_OPTIONS = '--require=' + JSON.stringify(__filename);

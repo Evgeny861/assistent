@@ -9,7 +9,8 @@ import { z } from 'zod';
 import { db, listEntries, addEntry, closeDb } from './db.js';
 import { categoryById, deleteCategory, ensureCategory, listCategories, renameCategory, validCategoryName } from './categories.js';
 import { isTelegramUserAllowed, resolveOwner } from './auth.js';
-import { getClassifier, KINDS } from './classifier.js';
+import { cloudAllowed } from './llmProvider.js';
+import { KINDS } from './classifier.js';
 import { RateLimiter } from './rateLimit.js';
 import { AiWorker } from './aiWorker.js';
 import { startTelegramBot } from './bot.js';
@@ -200,7 +201,7 @@ if (existsSync(webRoot)) {
 }
 
 await app.listen({ host: process.env.HOST || '127.0.0.1', port: Number(process.env.PORT || 3000) });
-app.log.info(`IdeaFlow listening (classifier: ${getClassifier().name}, devBypass: ${devMode ? 'ON' : 'off'})`);
+app.log.info(`IdeaFlow listening (classifier: ${cloudAllowed() ? 'gemini' : 'rules'}, devBypass: ${devMode ? 'ON' : 'off'})`);
 
 if (token) {
   bot = startTelegramBot({ token, db, log: app.log, webOrigin: process.env.WEB_ORIGIN });

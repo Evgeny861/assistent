@@ -691,6 +691,31 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   assert.deepEqual(db.prepare('SELECT entry_id FROM telegram_search_results WHERE chat_id = ? AND message_id = ?')
     .get(111, selected.message_id), { entry_id: geyserCopy.id });
 
+  // The same Telegram handlers must still require an explicit confirmation
+  // and reject a duplicate even when a local proposal is immediately ready.
+  await bot.stop();
+  let proposals = 0;
+  bot = startTelegramBot({ token: BOT_TOKEN, db, log, apiBaseURL: `http://127.0.0.1:${mockPort}`,
+    routing: { policy: 'local-only', local: async () => {
+      proposals++;
+      return { status: 'ok', value: { newTopic: true, reasoning: 'private-sentinel',
+        decision: { action: 'draft', classification: { title: 'Локальная проверка', kind: 'idea', confidence: 1 } } } };
+    } },
+  });
+  const count = entries().length;
+  const index = draftMessages().length;
+  queue.push(privateText(140, 111, 'Локальная проверка'));
+  const localDraft = await nextDraft(index);
+  assert.equal(entries().length, count);
+  assert.doesNotMatch(JSON.stringify(db.prepare('SELECT state FROM telegram_drafts').all()), /private-sentinel/);
+  const confirm = menu(localDraft)[0].callback_data;
+  queue.push(press(141, 111, localDraft.message_id, confirm), press(142, 111, localDraft.message_id, confirm));
+  await waitFor(() => calls.some(call => call.callback_query_id === '142'), 'duplicate processed');
+  assert.equal(proposals, 1);
+  assert.equal(entries().length, count + 1);
+  assert.equal((entries().at(-1) as { classification_source: string }).classification_source, 'local');
+  assert.doesNotMatch(JSON.stringify(calls), /private-sentinel/);
+
 });
 
 

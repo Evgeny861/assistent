@@ -96,6 +96,8 @@ Auth: `x-telegram-init-data` header, HMAC-validated server-side (±1 h freshness
 
 ## Classification (optional, fail-open)
 
+Для конфиденциального режима задайте `AI_PROVIDER_POLICY=local-only` на сервере. Без внедрённого транспорта используются только локальные правила. [Контракт A1 и проверка](docs/A1-PROVIDER-ROUTING.md).
+
 - Default: deterministic rule-based classifier (prefixes `Идея:/Задача:/…`, Russian/English keyword sets, `#tags`). This is not AI and works offline.
 - Optional: set `GEMINI_API_KEY` and, if needed, `GEMINI_MODEL` (default `gemini-3.5-flash`). Requests have a 10 s timeout and one retry on 429/5xx.
 - The entry is committed before classification. On provider failure, rules take over. The UI shows which classifier ran. The original text and fields edited by the user are preserved.
