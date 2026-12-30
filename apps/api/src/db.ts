@@ -214,6 +214,14 @@ const migrations: Migration[] = [
   },
   { version: 12, up: () => migratePolicy(db) },
   { version: 13, up: () => db.exec(localJobSchema) },
+  { version: 14, up: () => db.exec(`
+    CREATE TABLE classifier_worker_mode (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+      mode TEXT NOT NULL CHECK(mode IN ('legacy','test-local'))
+    ) STRICT;
+    INSERT INTO classifier_worker_mode SELECT 1,'test-local'
+      WHERE EXISTS (SELECT 1 FROM local_jobs WHERE task='classifier');
+  `) },
 ];
 function migrate() {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');

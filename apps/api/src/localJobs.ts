@@ -21,7 +21,7 @@ type Job = { job:string; owner:string; task:'classifier'|'planner'; target:strin
 export type Offer = Job & { epoch:number; lease:string; device:string; boot:string };
 export type Issued = Offer & { reservation:string };
 type Row = Omit<Issued, "reservation"> & { reservation:string|null; cloudEligible:number; state:string; untilMs:number; retries:number; receipt:string|null };
-const uuid = (s:string) => typeof s === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(s);
+export const uuid = (s:string) => typeof s === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(s);
 
 export function localJobs(db: Database, clock = Date.now) {
   // Returning an issuance grant from a savepoint would allow rollback after dispatch.

@@ -48,7 +48,7 @@ let reminderDelivery: ReturnType<typeof startReminderDelivery> | undefined;
 
 // Recovery loop: re-classifies pending entries (immediately after startup, then every few seconds).
 const aiWorker = new AiWorker(db);
-aiWorker.start();
+if (!aiWorker.start()) console.warn('Classifier worker start refused by database mode guard');
 
 const entryPatchSchema = z.object({
   title: z.string().trim().min(1).max(180).optional(),

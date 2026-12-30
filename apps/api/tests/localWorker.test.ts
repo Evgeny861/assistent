@@ -20,6 +20,61 @@ test('AiWorker only sends after commit and fences issued work across restarts', 
   const workers:AiWorker[]=[];
   const stop=()=>workers.splice(0).forEach(w=>w.stop());
   t.after(()=>{stop();peer.close();closeDb();rmSync(dir,{recursive:true,force:true});});
+  for(const injectedFirst of [false,true]) await t.test(
+    (injectedFirst?'local':'legacy')+' holds response across competing start and pins mode across reopen', async sub=>{
+      const file=join(dir,String(injectedFirst)+'.db');
+      await db.backup(file);
+      const connect=()=>{const c=new Database(file);configurePolicy(c);return c;};
+      let a=connect(), b=connect();
+      const held=Promise.withResolvers<void>();
+      let cloud=0,local=0,offers=0;
+      const value={title:'Тест',kind:'idea',confidence:1};
+      sub.mock.method(globalThis,'fetch',async()=>{
+        cloud++;
+        await held.promise;
+        return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(value)}]}}]});
+      });
+      const adapter:TestLocalClassifier={
+        owner:'11',device:randomUUID(),boot:randomUUID(),timeoutMs:5000,
+        async admit({lease}){offers++;return {lease,status:'ready',reservation:randomUUID()};},
+        async infer({lease,reservation}){local++;await held.promise;return {lease,reservation,value};}
+      };
+      const launch=(c:Database.Database,injected:boolean)=>{
+        const w=new AiWorker(c,{pollMs:60000},undefined,injected?adapter:undefined);
+        workers.push(w);
+        const ok=w.start();
+        w.kick();
+        return ok;
+      };
+      const pause=()=>new Promise(resolve=>setTimeout(resolve,10));
+      const done=()=>a.prepare("SELECT count(*) FROM entries WHERE ai_state='done' AND classification_source=?")
+        .pluck().get(injectedFirst?'local':'gemini');
+      try {
+        assert.equal(b.transaction(()=>launch(b,!injectedFirst))(),false);
+        assert.equal(new AiWorker(b,{},undefined,{...adapter,boot:'invalid'}).start(),false);
+        assert.equal(b.prepare('SELECT count(*) FROM classifier_worker_mode').pluck().get(),0);
+        addEntry('11','ordinary synthetic note',a);
+        launch(a,injectedFirst);
+        for(let i=0;i<100 && !cloud && !local;i++) await pause();
+        const admitted=launch(b,!injectedFirst);
+        await pause();
+        const calls=[cloud,local,offers];
+        held.resolve();
+        for(let i=0;i<100 && !done();i++) await pause();
+        assert.deepEqual(calls,injectedFirst?[0,1,1]:[1,0,0]);
+        assert.equal(admitted,false);
+        assert.equal(done(),1);
+        stop();a.close();b.close();
+        a=connect();b=connect();
+        addEntry('11','another synthetic note',a);
+        assert.equal(launch(b,!injectedFirst),false);
+        await pause();
+        assert.deepEqual([cloud,local,offers],calls);
+        assert.equal(launch(a,injectedFirst),true);
+        for(let i=0;i<100 && done()!==2;i++) await pause();
+        assert.equal(done(),2);
+      } finally {held.resolve();stop();a.close();b.close();}
+    });
   const row=(id:string)=>db.prepare(`SELECT ai_state,classification_source,ai_attempts,next_ai_at,
     j.state,j.receipt,e.title FROM entries e LEFT JOIN local_jobs j ON j.target=e.id WHERE e.id=?`).get(id) as any;
   const wait=async(id:string,state:string)=>{

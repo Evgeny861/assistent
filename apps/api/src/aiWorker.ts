@@ -2,7 +2,7 @@ import type { Database } from 'better-sqlite3';
 import type { Routing } from './llmProvider.js';
 import { createHash } from 'node:crypto';
 import { isTelegramUserAllowed } from './auth.js';
-import { localJobs, type Offer, type Issued } from './localJobs.js';
+import { localJobs, uuid, type Offer, type Issued } from './localJobs.js';
 import { applyClassification, classificationSchema, classifyEntry } from './classifier.js';
 
 // Trusted synthetic adapter only. The admission callback sees no entry text.
@@ -44,12 +44,28 @@ export class AiWorker {
     if (testLocal) this.opts.concurrency = 1;
   }
 
-  start(): void {
-    if (this.timer) return;
+  start(): boolean {
+    if (this.timer) return true;
+    const adapter = this.testLocal;
+    if (adapter && (this.route || !/^[1-9][0-9]*$/.test(adapter.owner) ||
+        !isTelegramUserAllowed(adapter.owner) || !uuid(adapter.device) || !uuid(adapter.boot) ||
+        !Number.isInteger(adapter.timeoutMs) || adapter.timeoutMs < 1 || adapter.timeoutMs > 10000)) return false;
+
+    // A nested transaction could roll back after dispatch. Commit the mode first.
+    if (this.db.inTransaction) return false;
+    const mode = adapter ? 'test-local' : 'legacy';
+    const admitted = this.db.transaction(() => {
+      this.db.prepare(`INSERT INTO classifier_worker_mode(singleton,mode) VALUES(1,?)
+        ON CONFLICT(singleton) DO NOTHING`).run(mode);
+      return this.db.prepare('SELECT mode FROM classifier_worker_mode WHERE singleton=1').pluck().get() === mode;
+    }).immediate();
+    if (!admitted) return false;
+
     // Recover pending work right after startup instead of waiting for the first tick.
     this.timer = setInterval(() => void this.tick(), this.opts.pollMs);
     void this.tick();
     this.timer.unref?.();
+    return true;
   }
 
   stop(): void {
