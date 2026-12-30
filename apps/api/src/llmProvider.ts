@@ -16,9 +16,11 @@ type Generation<T> =
 const offline = (reason: Failure) => ({ source: 'rules', value: null, reason } as const);
 
 export function cloudAllowed(route: Routing = {}) {
-  // An unset policy retains the original opt-in via GEMINI_API_KEY. Fail closed
-  // on unknown settings. A call can tighten but never relax process policy.
-  return route.policy === undefined && process.env.AI_PROVIDER_POLICY === undefined &&
+  // Only an unset or explicit auto policy retains the existing Gemini opt-in.
+  // Unknown settings (including an explicit empty value) fail closed. A call
+  // can tighten but never relax process policy.
+  const policy = process.env.AI_PROVIDER_POLICY;
+  return route.policy === undefined && (policy === undefined || policy === 'auto') &&
     !!process.env.GEMINI_API_KEY;
 }
 

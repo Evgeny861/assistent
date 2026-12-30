@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { classifyNote, classificationSchema } from '../src/classifier.js';
 import { planConversation } from '../src/conversation.js';
 import { generateJson, type Routing } from '../src/llmProvider.js';
@@ -103,4 +104,33 @@ test('Gemini retry is limited to inference and malformed replies stay offline', 
   process.env.AI_PROVIDER_POLICY = 'typo';
   assert.deepEqual(await generate({}), { source: 'rules', value: null, reason: 'unavailable' });
   assert.equal(calls, 3);
+});
+
+
+test('deployment passes privacy policy and explicit auto preserves only the legacy fallback', async t => {
+  const compose = readFileSync(new URL('../../../compose.yaml', import.meta.url), 'utf8');
+  assert.match(compose, /^\s*AI_PROVIDER_POLICY:\s*"\$\{AI_PROVIDER_POLICY-auto\}"\s*$/m);
+  const previous = { key: process.env.GEMINI_API_KEY, policy: process.env.AI_PROVIDER_POLICY };
+  process.env.GEMINI_API_KEY = 'synthetic';
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    candidates: [{ content: { parts: [{ text: JSON.stringify(value) }] } }],
+  }));
+  try {
+    process.env.AI_PROVIDER_POLICY = 'auto';
+    assert.equal((await generate({})).source, 'gemini');
+    assert.equal((await generate({ policy: 'local-only' })).source, 'rules');
+    for (const policy of ['local-only', '', 'unknown']) {
+      process.env.AI_PROVIDER_POLICY = policy;
+      assert.equal((await generate({})).source, 'rules');
+      assert.equal((await generate({ local: async () => ({ status: 'unavailable' }) })).source, 'rules');
+    }
+    delete process.env.AI_PROVIDER_POLICY;
+    assert.equal((await generate({})).source, 'gemini');
+    assert.equal(fetch.mock.callCount(), 2);
+  } finally {
+    if (previous.key === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previous.key;
+    if (previous.policy === undefined) delete process.env.AI_PROVIDER_POLICY;
+    else process.env.AI_PROVIDER_POLICY = previous.policy;
+  }
 });
