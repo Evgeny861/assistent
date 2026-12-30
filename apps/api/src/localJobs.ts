@@ -18,8 +18,8 @@ export const localJobSchema = `
 
 type Job = { job:string; owner:string; task:'classifier'|'planner'; target:string;
   revision:string; scope:number; deadline:number };
-type Offer = Job & { epoch:number; lease:string; device:string; boot:string };
-type Issued = Offer & { reservation:string };
+export type Offer = Job & { epoch:number; lease:string; device:string; boot:string };
+export type Issued = Offer & { reservation:string };
 type Row = Omit<Issued, "reservation"> & { reservation:string|null; cloudEligible:number; state:string; untilMs:number; retries:number; receipt:string|null };
 const uuid = (s:string) => typeof s === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(s);
 
@@ -100,13 +100,18 @@ export function localJobs(db: Database, clock = Date.now) {
         return { ...key, epoch:r.epoch+1, lease, device, boot };
       });
     },
-    busy(key:Offer) {
+    busy(key:Offer, scheduleEntry=false) {
       return atomic(() => {
         const now=clock(), r=offered(key,now);
         if (!r) return false;
         const delay=Math.min(1800000,30000*2**r.retries + randomInt(5000));
         db.prepare("UPDATE local_jobs SET state='deferred',retries=retries+1,untilMs=? WHERE job=?")
           .run(now+delay,r.job);
+        if (scheduleEntry) {
+          if (r.task!=='classifier' || db.prepare(`UPDATE entries SET next_ai_at=? WHERE owner_id=? AND id=?
+            AND updated_at=? AND ai_state='pending'`).run(new Date(now+delay).toISOString(),r.owner,r.target,r.revision).changes!==1)
+            throw Error('Stale deferral');
+        }
         return true;
       });
     },
@@ -129,13 +134,33 @@ export function localJobs(db: Database, clock = Date.now) {
         return true;
       });
     },
-    complete(key:Issued,digest:string) {
+    issueClassifier(offer:Offer, reservation:string) {
+      if (offer.task!=="classifier") return;
+      const key=this.issue(offer,reservation);
+      if (!key) return;
+      try {
+        const payload=atomic(() => {
+          const r=exact(key), now=clock();
+          if (!r || r.task!=='classifier' || r.state!=='issued' || r.reservation!==key.reservation ||
+              now>=r.untilMs || !current(r,now)) return;
+          const body=db.prepare(`SELECT original_text text,tags FROM entries WHERE owner_id=? AND id=? AND updated_at=?
+            AND ai_state='pending' AND data_policy IN ('local-only','cloud-eligible')`)
+            .get(r.owner,r.target,r.revision) as {text:string;tags:string}|undefined;
+          return body && {key,...body};
+        });
+        if (!payload?.text) this.unknown(key);
+        return payload;
+      } catch (error) { this.unknown(key); throw error; }
+    },
+    complete(key:Issued,digest:string, apply?:()=>number) {
       return atomic(() => {
         const r=exact(key), now=clock();
         if (!r || !r.reservation || r.reservation!==key.reservation || typeof digest!=='string' || !/^[a-f0-9]{64}$/.test(digest)) return false;
         if (r.state==='completed') return r.receipt===digest ? 'duplicate' : false;
         if (r.state!=='issued' || now>=r.untilMs || !current(r,now)) return false;
-        db.prepare("UPDATE local_jobs SET state='completed',receipt=? WHERE job=?").run(digest,r.job);
+        if (apply && apply()!==1) throw Error('Classification not applied');
+        if (db.prepare("UPDATE local_jobs SET state='completed',receipt=? WHERE job=? AND state='issued'").run(digest,r.job).changes!==1)
+          throw Error('Receipt not committed');
         return 'completed';
       });
     },

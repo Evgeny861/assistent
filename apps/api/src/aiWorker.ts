@@ -1,6 +1,25 @@
 import type { Database } from 'better-sqlite3';
 import type { Routing } from './llmProvider.js';
-import { classifyEntry } from './classifier.js';
+import { createHash } from 'node:crypto';
+import { isTelegramUserAllowed } from './auth.js';
+import { localJobs, type Offer, type Issued } from './localJobs.js';
+import { applyClassification, classificationSchema, classifyEntry } from './classifier.js';
+
+// Trusted synthetic adapter only. The admission callback sees no entry text.
+export interface TestLocalClassifier {
+  owner:string; device:string; boot:string; timeoutMs:number;
+  admit(offer:Readonly<Offer>):Promise<{lease:string; status:'busy'|'unavailable'|'ready'; reservation?:string}>;
+  infer(grant:Readonly<Issued>, text:string):Promise<{lease:string; reservation:string; value:unknown}>;
+}
+
+async function bounded<T>(call:Promise<T>, ms:number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([call,new Promise<never>((_,reject)=>{
+      timer=setTimeout(()=>reject(Error('Local timeout')),ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
 
 const DEFAULTS = { pollMs: 5_000, maxAttempts: 5, concurrency: 2 };
 const BACKOFF_BASE_MS = 30_000;
@@ -18,15 +37,18 @@ export class AiWorker {
   private timer: ReturnType<typeof setInterval> | null = null;
   private opts: Required<typeof DEFAULTS>;
 
-  constructor(private db: Database, opts: Partial<typeof DEFAULTS> = {}, private readonly route?: Routing) {
+  constructor(private db: Database, opts: Partial<typeof DEFAULTS> = {}, private readonly route?: Routing,
+    private readonly testLocal?: TestLocalClassifier) {
     this.opts = { ...DEFAULTS, ...opts };
+    // Owner-wide epochs invalidate sibling in-flight results on any write.
+    if (testLocal) this.opts.concurrency = 1;
   }
 
   start(): void {
     if (this.timer) return;
     // Recover pending work right after startup instead of waiting for the first tick.
-    void this.tick();
     this.timer = setInterval(() => void this.tick(), this.opts.pollMs);
+    void this.tick();
     this.timer.unref?.();
   }
 
@@ -49,8 +71,14 @@ export class AiWorker {
     try {
       const now = new Date().toISOString();
       const rows = this.db.prepare(
-        'SELECT id, owner_id, original_text, title, kind, project, tags, ai_state, updated_at, ai_attempts FROM entries WHERE ai_state = \'pending\' AND (next_ai_at = \'\' OR next_ai_at <= ?) ORDER BY created_at ASC LIMIT ' + BATCH
-      ).all(now) as AiRow[];
+        `SELECT id, owner_id, ${this.testLocal ? "" : "original_text, title, kind, project, tags,"} ai_state, updated_at, ai_attempts
+          FROM entries e WHERE ai_state='pending' AND (next_ai_at='' OR next_ai_at<=@now)
+          AND (@injected=0 OR owner_id=@owner)
+          AND NOT EXISTS (SELECT 1 FROM local_jobs j WHERE j.target=e.id AND j.owner=e.owner_id
+            AND j.task='classifier' AND (@injected=0 OR j.revision<>e.updated_at OR j.deadline<=@ms
+              OR j.state NOT IN ('pending','deferred','offered') OR j.untilMs>@ms))
+          ORDER BY created_at ASC LIMIT ` + BATCH
+      ).all({now,ms:Date.now(),injected:Number(!!this.testLocal),owner:this.testLocal?.owner ?? ''}) as AiRow[];
       for (const row of rows) {
         if (this.inFlight.size >= this.opts.concurrency) break;
         if (this.inFlight.has(row.id)) continue;
@@ -67,6 +95,10 @@ export class AiWorker {
 
   private async process(row: AiRow): Promise<void> {
     try {
+      if (this.testLocal) return await this.processLocal(row,this.testLocal);
+      // A ledger claim may have appeared after this batch was selected.
+      if (this.db.prepare("SELECT 1 FROM local_jobs WHERE owner=? AND task='classifier' AND target=?")
+        .get(row.owner_id,row.id)) return;
       const outcome = await classifyEntry(row, this.db, this.route);
       if (outcome === 'failed') {
         const attempts = row.ai_attempts + 1;
@@ -81,6 +113,48 @@ export class AiWorker {
       // 'done'/'skipped' need no bookkeeping: the entry is either resolved or no longer pending.
     } finally {
       this.inFlight.delete(row.id);
+    }
+  }
+
+  private async processLocal(row:AiRow, adapter:TestLocalClassifier) {
+    const jobs=localJobs(this.db);
+    const {owner,device,boot,timeoutMs}=adapter;
+    const running=this.timer;
+    if (!/^[1-9][0-9]*$/.test(owner) || this.route) return;
+    const authorized=()=>running!==null && running===this.timer && adapter.owner===owner && owner===row.owner_id &&
+      adapter.device===device && adapter.boot===boot && isTelegramUserAllowed(owner);
+    let issued:Issued|undefined;
+    try {
+      if (!authorized() || !Number.isInteger(timeoutMs) || timeoutMs<1 || timeoutMs>10000) return;
+      const prior=this.db.prepare(`SELECT job FROM local_jobs WHERE owner=? AND task='classifier'
+        AND target=? AND revision=? AND cloudEligible=0`).pluck().get(owner,row.id,row.updated_at) as string|undefined;
+      const job=prior ? jobs.lookup(owner,prior) : jobs.enqueue(owner,'classifier',row.id,Date.now()+3600000);
+      if (!job || job.revision!==row.updated_at) return;
+      const offer=jobs.offer(jobs.refresh(job) ?? job,device,boot);
+      if (!offer) return;
+      const reply=await bounded(adapter.admit(Object.freeze({...offer})),timeoutMs);
+      if (!authorized() || reply.lease!==offer.lease) return;
+      // No cloud path in this slice. Both explicit refusals remain pending.
+      if (reply.status==='busy' || reply.status==='unavailable') {
+        jobs.busy(offer,true);
+        return;
+      }
+      if (reply.status!=='ready' || !reply.reservation) return;
+      const payload=jobs.issueClassifier(offer,reply.reservation);
+      if (!payload?.text) return;
+      issued=payload.key;
+      if (!authorized() || Buffer.byteLength(payload.text)>65536) return;
+      const answer=await bounded(adapter.infer(Object.freeze({...issued}),payload.text),timeoutMs);
+      if (!authorized() || answer.lease!==issued.lease || answer.reservation!==issued.reservation) return;
+      const parsed=classificationSchema.strict().safeParse(answer.value);
+      if (!parsed.success) return;
+      const digest=createHash('sha256').update(JSON.stringify(parsed.data)).digest('hex');
+      if (jobs.complete(issued,digest,()=>applyClassification({...row,tags:payload.tags},this.db,parsed.data,'local',true,{policy:'local-only'}))
+          ==='completed') issued=undefined;
+    } catch {
+      // No general retry/failure bookkeeping on this path. The ledger owns recovery.
+    } finally {
+      if (issued) try { jobs.unknown(issued); } catch { /* durable issued still fences replay */ }
     }
   }
 }
