@@ -109,5 +109,89 @@ test('one synthetic cloud issue only on explicit pre-body unavailability',async 
       } finally { stop();a.close();b.close();process.env.AI_PROVIDER_POLICY='auto'; }
     });
   }
+  for(const mode of ['off','lost','busy','unknown','stale','future','partial','ambiguous','missing','foreign',
+    'ready','readyRefusal','change','afterCommit','private','revoke','localWon','writeFail']){
+    await t.test('readiness '+mode,async()=>{
+      const path=join(dir,'ready-'+mode+'.db');
+      await db.backup(path);
+      const open=()=>{const c=new Database(path);configurePolicy(c);return c;};
+      let a=open(), b=open();
+      const id=addEntry('11','only original',a,undefined,mode==='private').id;
+      const row=()=>b.prepare(`SELECT j.*,e.ai_state,e.classification_source,e.next_ai_at FROM entries e
+        JOIN local_jobs j ON j.target=e.id WHERE e.id=?`).get(id) as any;
+      if(mode==='writeFail') a.exec(`CREATE TRIGGER deny BEFORE UPDATE ON local_jobs
+        WHEN NEW.state='cloud' BEGIN SELECT RAISE(ABORT,'fixture'); END`);
+      const device=randomUUID(),boot=randomUUID(),at=Date.now();
+      const value={title:'Ответ',kind:'note',confidence:1};
+      let reads=0,admit=0,local=0,cloud=0,proof=false;
+      let old:Offer;
+      const adapter:TestLocalClassifier={
+        owner:'11',device,boot,timeoutMs:200,
+        readinessMock(){
+          reads++;
+          if(reads===1){
+            const r=row();
+            old={job:r.job,owner:r.owner,task:r.task,target:r.target,revision:r.revision,
+              scope:r.scope,deadline:r.deadline,epoch:r.epoch,lease:r.lease,device,boot};
+            if(mode==='localWon') localJobs(b).issue(old,randomUUID());
+            if(mode==='revoke') b.prepare("UPDATE entries SET data_policy='local-only' WHERE id=?").run(id);
+          }
+          if(mode==='missing') return;
+          const changed=(mode==='change' && reads>=2) || (mode==='afterCommit' && reads>=3);
+          return {owner:mode==='foreign'?'22':'11',device,boot,complete:mode!=='partial',
+            generation:changed?2:1,at:at+(mode==='stale'?-5000:mode==='future'?5000:0),
+            status:changed || mode.startsWith('ready')?'ready':['busy','unknown'].includes(mode)?mode:'no-ready',
+            ...(mode==='ambiguous'?{other:'ready'}:{})};
+        },
+        async admit({lease}){
+          admit++;
+          return mode==='readyRefusal'?{lease,status:'unavailable'}:{lease,status:'ready',reservation:randomUUID()};
+        },
+        async infer({lease,reservation}){local++;return {lease,reservation,value};},
+        async cloudMock(reservation,text){
+          cloud++;
+          const r=row();
+          proof=r.state==='cloud' && r.reservation===reservation && text==='only original' &&
+            !localJobs(b).issue(old,randomUUID()) && !localJobs(b).issueCloudClassifier(old);
+          if(mode==='lost') throw Error('lost');
+          return {reservation,value};
+        }
+      };
+      const start=(c:Database.Database)=>{
+        const w=new AiWorker(c,{pollMs:60000},undefined,adapter);
+        assert.ok(w.start());return w;
+      };
+      const run=async()=>{
+        const one=start(a),two=start(b);
+        await new Promise(resolve=>setTimeout(resolve,15));
+        one.stop();two.stop();
+      };
+      try {
+        await run();
+        const sent=mode==='off'||mode==='lost';
+        assert.equal(proof,sent);
+        assert.equal(admit,Number(mode.startsWith('ready')));
+        assert.equal(local,Number(mode==='ready'));
+        assert.equal(cloud,Number(sent));
+        assert.equal(row().classification_source,mode==='off'?'cloud-mock':mode==='ready'?'local':null);
+        if(mode==='writeFail'||mode==='revoke') assert.equal(row().state,'offered');
+        else if(mode==='localWon') assert.equal(row().state,'issued');
+        else if(mode==='afterCommit'||mode==='lost') assert.equal(row().state,'unknown');
+        else if(mode==='ready'||mode==='off') assert.equal(row().state,'completed');
+        else {
+          assert.equal(row().state,'deferred');
+          assert.ok(Date.parse(row().next_ai_at)>Date.now());
+        }
+        if(sent || mode==='afterCommit'||mode==='localWon'){
+          a.close();b.close();a=open();b=open();
+          const before=reads;
+          await run();
+          assert.equal(reads,before);
+          assert.equal(cloud,Number(sent));
+          assert.equal(localJobs(b).issue(old,randomUUID()),undefined);
+        }
+      } finally {a.close();b.close();}
+    });
+  }
   assert.equal(network.mock.callCount(),0);
 });

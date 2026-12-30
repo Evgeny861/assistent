@@ -61,10 +61,10 @@ export function localJobs(db: Database, clock = Date.now) {
   }
   // The winning commit alone returns a grant. Old cloud rows without
   // a reservation remain terminal and can never be upgraded or resumed.
-  function closeOffer(key:Offer, reservation:string|null) {
+  function closeOffer(key:Offer, reservation:string|null, stillValid?:()=>boolean) {
     return atomic(() => {
       const now=clock(), r=offered(key,now);
-      if (!r || !cloudPermitted(r)) return false;
+      if (!r || !cloudPermitted(r) || (stillValid && !stillValid())) return false;
       return db.prepare(`UPDATE local_jobs SET state='cloud',epoch=epoch+1,reservation=?,untilMs=?
         WHERE job=? AND state='offered'`).run(reservation,Math.min(now+60000,r.deadline),r.job).changes===1;
     });
@@ -142,9 +142,9 @@ export function localJobs(db: Database, clock = Date.now) {
     // Only an authenticated explicit pre-body refusal may call this operation.
     // Only the single entry, without additional context, is eligible in v1.
     unavailable(key:Offer) { return closeOffer(key,null); },
-    issueCloudClassifier(offer:Offer) {
+    issueCloudClassifier(offer:Offer, stillValid?:()=>boolean) {
       const reservation=randomUUID();
-      if (!closeOffer(offer,reservation)) return;
+      if (!closeOffer(offer,reservation,stillValid)) return;
       const key={...offer,epoch:offer.epoch+1,reservation};
       try {
         const payload=atomic(() => {

@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type { Database } from 'better-sqlite3';
 import type { Routing } from './llmProvider.js';
 import { createHash } from 'node:crypto';
@@ -7,9 +8,30 @@ import { isTelegramUserAllowed } from './auth.js';
 import { localJobs, uuid, type Offer, type Issued } from './localJobs.js';
 import { applyClassification, classificationSchema, classifyEntry } from './classifier.js';
 
+// One trusted in-memory snapshot, never a network probe. Each publication
+// must advance generation, including changes back to an earlier status.
+const readiness = z.object({
+  owner:z.string(), device:z.string(), boot:z.string(), complete:z.literal(true),
+  generation:z.number().int().positive().safe(), at:z.number().int().positive().safe(),
+  status:z.enum(['ready','busy','unknown','no-ready'])
+}).strict();
+
+function observe(read:()=>unknown, offer:Offer, timeoutMs:number) {
+  const start=performance.now();
+  try {
+    const result=readiness.safeParse(read());
+    if (!result.success) return;
+    const s=result.data, age=Date.now()-s.at;
+    if (s.owner!==offer.owner || s.device!==offer.device || s.boot!==offer.boot ||
+        age<0 || age>1500 || performance.now()-start>=timeoutMs) return;
+    return s;
+  } catch { return; }
+}
+
 // Trusted synthetic adapter only. The admission callback sees no entry text.
 export interface TestLocalClassifier {
   owner:string; device:string; boot:string; timeoutMs:number;
+  readinessMock?:()=>unknown;
   // Separate synthetic sink. Never pass the local offer, tags or context.
   cloudMock?(nonce:string, text:string):Promise<{reservation:string; value:unknown}>;
   admit(offer:Readonly<Offer>):Promise<{lease:string; status:'busy'|'unavailable'|'ready'; reservation?:string}>;
@@ -138,11 +160,11 @@ export class AiWorker {
 
   private async processLocal(row:AiRow, adapter:TestLocalClassifier) {
     const jobs=localJobs(this.db);
-    const {owner,device,boot,timeoutMs,cloudMock}=adapter;
+    const {owner,device,boot,timeoutMs,cloudMock,readinessMock}=adapter;
     const running=this.timer;
     if (!/^[1-9][0-9]*$/.test(owner) || this.route) return;
     const authorized=()=>running!==null && running===this.timer && adapter.owner===owner && owner===row.owner_id &&
-      adapter.cloudMock===cloudMock && adapter.device===device && adapter.boot===boot && isTelegramUserAllowed(owner);
+      adapter.readinessMock===readinessMock && adapter.cloudMock===cloudMock && adapter.device===device && adapter.boot===boot && isTelegramUserAllowed(owner);
     let issued:Issued|undefined;
     try {
       if (!authorized() || !Number.isInteger(timeoutMs) || timeoutMs<1 || timeoutMs>10000) return;
@@ -152,23 +174,44 @@ export class AiWorker {
       if (!job || job.revision!==row.updated_at) return;
       const offer=jobs.offer(jobs.refresh(job) ?? job,device,boot);
       if (!offer) return;
-      const reply=await bounded(adapter.admit(Object.freeze({...offer})),timeoutMs);
-      if (!authorized() || reply.lease!==offer.lease) return;
-      const cloud=reply.status==='unavailable';
-      if (reply.status==='busy' || (cloud && !cloudMock)) {
+      // offer is an internal ledger nonce only. No local reservation yet.
+      const started=performance.now();
+      const snapshot=readinessMock===undefined ? undefined : observe(readinessMock,offer,timeoutMs);
+      const unchanged=()=>{
+        if (readinessMock===undefined) return true;
+        const now=observe(readinessMock,offer,timeoutMs);
+        return !!snapshot && !!now && now.generation===snapshot.generation &&
+          now.at===snapshot.at && now.status===snapshot.status && performance.now()-started<timeoutMs;
+      };
+      if (readinessMock!==undefined && snapshot?.status!=='ready' && snapshot?.status!=='no-ready') {
         jobs.busy(offer,true);
         return;
       }
-      if (cloud ? Object.keys(reply).some(k=>k!=='lease' && k!=='status') :
-          reply.status!=='ready' || !reply.reservation) return;
+      let cloud=snapshot?.status==='no-ready';
+      let reservation:string|undefined;
+      if (!cloud) {
+        if (!authorized() || !unchanged()) { jobs.busy(offer,true); return; }
+        const reply=await bounded(adapter.admit(Object.freeze({...offer})),timeoutMs);
+        if (!authorized() || reply.lease!==offer.lease) return;
+        // A ready decision is local-only for this attempt. The previous
+        // explicit refusal contract remains available without a snapshot source.
+        cloud=readinessMock===undefined && reply.status==='unavailable' &&
+          Object.keys(reply).every(k=>k==='lease' || k==='status');
+        if (!cloud && (reply.status!=='ready' || !reply.reservation || !unchanged())) {
+          jobs.busy(offer,true);
+          return;
+        }
+        reservation=reply.reservation;
+      }
+      if (!authorized() || (cloud && !cloudMock)) { jobs.busy(offer,true); return; }
       const policy:Routing=cloud ? pinPolicy(this.db,owner,{}, {entry:row.id}) : {policy:'local-only'};
-      const payload=cloud ? jobs.issueCloudClassifier(offer) : jobs.issueClassifier(offer,reply.reservation!);
+      const payload=cloud ? jobs.issueCloudClassifier(offer,unchanged) : jobs.issueClassifier(offer,reservation!);
       if (!payload?.text) {
         if (cloud) jobs.busy(offer,true); // only if still offered and current
         return;
       }
       issued=payload.key;
-      if (!authorized() || Buffer.byteLength(payload.text)>65536) return;
+      if (!unchanged() || !authorized() || Buffer.byteLength(payload.text)>65536) return;
       let value:unknown;
       if (cloud) {
         if (!cloudMock || !cloudAllowed(policy)) return;
