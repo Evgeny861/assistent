@@ -123,13 +123,24 @@ export async function classifyEntry(entry: { id: string; owner_id: string; origi
     const classified = await classifyNote(entry.original_text, existingProjects, pinned);
     if (!classified) return 'failed';
     const { value: result, source } = classified;
+    const applied = applyClassification(entry, db, result, source, !eligible, pinned);
+    return applied > 0 ? 'done' : 'skipped';
+  } catch {
+    return 'failed'; // fail-open: entry stays pending, original text untouched
+  }
+}
+
+// Synchronous so the ledger can include the same manual-field and category
+// safeguards in the receipt transaction.
+export function applyClassification(entry: {id:string; owner_id:string; updated_at:string; tags:string},
+  db:Database, result:Classification, source:Source, restricted:boolean, pinned:Routing) {
     // The AI cannot create arbitrary categories in the background. It can
     // select existing categories; configured allowlist values are explicitly approved.
     const wanted = result.project;
     const approvedByConfig = wanted && projectAllowlist.some((a) => categoryKey(a) === categoryKey(wanted));
     const now = new Date().toISOString();
     const tags = result.tags.length ? JSON.stringify(result.tags) : entry.tags;
-    const applied = deriving(db, entry.owner_id, !eligible, () => db.transaction(() => {
+    return deriving(db, entry.owner_id, restricted, () => db.transaction(() => {
       const fresh = db.prepare(`SELECT ai_state, updated_at, manual_fields, project, category_id
         FROM entries WHERE id = ? AND owner_id = ?`).get(entry.id, entry.owner_id) as {
         ai_state: string; updated_at: string; manual_fields: string; project: string; category_id: string | null;
@@ -152,11 +163,7 @@ export async function classifyEntry(entry: { id: string; owner_id: string; origi
           ai_state = 'done', classification_source = ?, updated_at = ?
         WHERE id = ? AND owner_id = ? AND ai_state = 'pending' AND updated_at = ?
       `).run(result.title, result.kind, chosen?.name ?? fresh.project, chosen?.id ?? fresh.category_id,
-        tags, Number(route?.policy === 'local-only'), source, now, entry.id, entry.owner_id, entry.updated_at);
+        tags, Number(pinned.policy === 'local-only'), source, now, entry.id, entry.owner_id, entry.updated_at);
       return res.changes;
     })());
-    return applied > 0 ? 'done' : 'skipped';
-  } catch {
-    return 'failed'; // fail-open: entry stays pending, original text untouched
-  }
 }
