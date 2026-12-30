@@ -30,9 +30,9 @@ export function categoryById(db: Database, owner: string, id: string) {
 export function ensureCategory(db: Database, owner: string, requested: string) {
   if (!validCategoryName(requested)) throw new Error('Некорректное название категории');
   const name = cleanCategoryName(requested);
-  db.prepare(`INSERT INTO categories (id, owner_id, name, normalized_name, created_at)
-    VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner_id, normalized_name) DO NOTHING`)
-    .run(randomUUID(), owner, name, categoryKey(name), new Date().toISOString());
+  db.prepare(`INSERT INTO categories (id, owner_id, name, normalized_name, created_at, data_policy)
+    VALUES (?, ?, ?, ?, ?, ai_policy(?)) ON CONFLICT(owner_id, normalized_name) DO NOTHING`)
+    .run(randomUUID(), owner, name, categoryKey(name), new Date().toISOString(), owner);
   return findCategory(db, owner, name)!;
 }
 export function renameCategory(db: Database, owner: string, id: string, requested: string) {

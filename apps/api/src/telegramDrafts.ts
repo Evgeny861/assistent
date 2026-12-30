@@ -1,3 +1,4 @@
+import { deriving } from './dataPolicy.js';
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import { findCategory, ensureCategory } from './categories.js';
@@ -12,11 +13,12 @@ export function getDecision(draft: TelegramDraft) {
   return draft.state.turns.at(-1)?.decision;
 }
 
-export function telegramDrafts(db: Database) {
+export function telegramDrafts(db: Database, privateOnly = false) {
   const select = db.prepare('SELECT revision, message_id, state FROM telegram_drafts WHERE owner_id = ?');
   const replace = db.prepare(`
-    INSERT INTO telegram_drafts (owner_id, revision, state) VALUES (?, ?, ?)
-    ON CONFLICT(owner_id) DO UPDATE SET revision = excluded.revision, message_id = NULL, state = excluded.state
+    INSERT INTO telegram_drafts (owner_id, revision, state, data_policy) VALUES (?, ?, ?, CASE WHEN ? THEN 'local-only' ELSE ai_policy(?) END)
+    ON CONFLICT(owner_id) DO UPDATE SET revision = excluded.revision, message_id = NULL, state = excluded.state,
+      data_policy = CASE WHEN telegram_drafts.data_policy='local-only' THEN 'local-only' ELSE excluded.data_policy END
   `);
   const update = db.prepare('UPDATE telegram_drafts SET state = ? WHERE owner_id = ? AND revision = ?');
   const attach = db.prepare('UPDATE telegram_drafts SET message_id = ? WHERE owner_id = ? AND revision = ?');
@@ -36,7 +38,15 @@ export function telegramDrafts(db: Database) {
       replyContext: previous?.state.replyContext,
       replyTelegramMessageId: previous?.state.replyTelegramMessageId,
     };
-    replace.run(owner, revision, JSON.stringify(state));
+    db.transaction(() => {
+      if (!previous) db.prepare("DELETE FROM telegram_drafts WHERE owner_id=?").run(owner);
+      else {
+        const current = get(owner);
+        if (current?.revision !== previous.revision || JSON.stringify(current.state) !== JSON.stringify(previous.state))
+          throw new Error('Stale draft');
+      }
+      replace.run(owner, revision, JSON.stringify(state), Number(privateOnly), owner);
+    })();
     return { revision, state, messageId: null };
   }
 
@@ -77,8 +87,8 @@ export function telegramDrafts(db: Database) {
   });
 
   const schedule = db.prepare(`
-    INSERT INTO reminders (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO reminders (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at, data_policy)
+    VALUES (?, ?, ?, ?, ?, ?, ai_policy(?))
   `);
   const confirmReminder = db.transaction((owner: string, revision: string, chatId: number) => {
     const draft = get(owner);
@@ -104,9 +114,9 @@ export function telegramDrafts(db: Database) {
         if (!updated.changes) { remove.run(owner, revision); return { stale: true } as const; }
       } else {
         const inserted = db.prepare(`INSERT OR IGNORE INTO reminders
-          (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at)
-          VALUES (?, ?, ?, ?, ?, ?)`)
-          .run(target.id, owner, chatId, dueAt, timeZone, dueAt);
+          (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at, data_policy)
+          VALUES (?, ?, ?, ?, ?, ?, ai_policy(?))`)
+          .run(target.id, owner, chatId, dueAt, timeZone, dueAt, owner);
         if (!inserted.changes) { remove.run(owner, revision); return { stale: true } as const; }
       }
       remove.run(owner, revision);
@@ -116,17 +126,23 @@ export function telegramDrafts(db: Database) {
       classification: { title, kind: 'task', tags: [], confidence: 1 },
       source: draft.state.source ?? 'rules',
     });
-    schedule.run(entry.id, owner, chatId, dueAt, timeZone, dueAt);
+    schedule.run(entry.id, owner, chatId, dueAt, timeZone, dueAt, owner);
     remove.run(owner, revision);
     return { expired: false, linked: false, title, dueAt, timeZone } as const;
   });
 
+  function guarded<A extends unknown[], T>(write: (owner: string, revision: string, ...args: A) => T) {
+    return db.transaction((owner: string, revision: string, ...args: A) => {
+      const allowed = db.prepare("SELECT 1 FROM telegram_drafts WHERE owner_id=? AND revision=? AND data_policy='cloud-eligible'").get(owner,revision);
+      return deriving(db,owner,!allowed,() => write(owner,revision,...args));
+    });
+  }
   return {
     get,
     begin,
-    confirm,
-    confirmAction,
-    confirmReminder,
+    confirm: guarded(confirm),
+    confirmAction: guarded(confirmAction),
+    confirmReminder: guarded(confirmReminder),
     claim: (id: number) => claimUpdate.run(id, new Date().toISOString()).changes === 1,
     update: (owner: string, revision: string, state: ConversationState) => update.run(JSON.stringify(state), owner, revision).changes === 1,
     attach: (owner: string, revision: string, messageId: number) => attach.run(messageId, owner, revision).changes === 1,
