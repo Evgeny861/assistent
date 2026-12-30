@@ -37,6 +37,15 @@ test('local proposals use only owner-scoped data and never execute',t=>{
   const deadline=build({text:'Сдать отчёт к завтра в 13:00'})!;
   assert.equal(deadline.parse(JSON.stringify({decision:{action:'reminder',title:'Отчёт',when:'завтра в 13:00'}})),undefined);
   for(const when of ['завтра в 13','послезавтра в 16:00','завтра в 14:00','']) assert.equal(schedule(when),undefined);
+  for(const request of ['Напомни завтра в 13:00 или в 15:00 забрать заказ',
+    'Напомни завтра в 13:00 или послезавтра в 15:00 забрать заказ',
+    'Напомни завтра в 13:00 или позже забрать заказ',
+    'Напомни завтра в 13:00, либо позже забрать заказ']) {
+    const ambiguous=build({text:request})!;
+    assert.equal(ambiguous.parse(JSON.stringify({decision:{action:'reminder',title:'Забрать заказ',when:'завтра в 13:00'}})),undefined);
+  }
+  const relative=build({text:'Напомни через 10 минут позвонить'})!;
+  assert.equal(relative.parse(JSON.stringify({decision:{action:'reminder',title:'Позвонить',when:'через 10 минут'}}))?.reminder?.draft.dueAt,input.sentAt+600000);
   for(const d of [{...draft,classification:{...draft.classification,reasoning:'x'}},
     {...draft,execute:true},{action:'reply',text:'<think>hidden</think>'},
     {action:'create_category',name:'Дом'},{...update,status:'active'},{...update,entryId:foreign},

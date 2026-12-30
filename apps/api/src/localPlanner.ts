@@ -102,8 +102,16 @@ export function localPlanner(db:Database,owner:string,input:unknown) {
            !quotedSchedule(when).test(request.toLowerCase()) ||
            /(?:^|\s)(?:до|к)\s*$/iu.test(request.slice(0,request.indexOf(when))) ||
            /^(до|к)\s/iu.test(when)) return;
+        // A model must not resolve an ambiguous schedule by quoting only one
+        // alternative. Cross-check the complete current utterance with the
+        // same deterministic parser, and reject adjacent textual alternatives.
+        const offset=request.indexOf(when);
+        if (/(?:^|\s)(?:или|либо)\s*$/iu.test(request.slice(0,offset)) ||
+            /^[\s,;:!?.–—-]*(?:или|либо)(?=$|\s)/iu.test(request.slice(offset+when.length))) return;
         const reminder=planReminder(when,sentAt,timeZone,{title:d.title,timeZone},{scheduleOnly:true});
-        if(epoch()!==version || reminder.question || !reminder.draft.dueAt) return;
+        const whole=planReminder(request,sentAt,timeZone,{title:d.title,timeZone},{scheduleOnly:true});
+        if(epoch()!==version || reminder.question || !reminder.draft.dueAt ||
+            whole.question || whole.draft.dueAt!==reminder.draft.dueAt) return;
         return {decision:d,reminder,requiresPreview:true};
       }
       if(epoch()!==version) return;
