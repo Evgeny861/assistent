@@ -36,7 +36,7 @@ const decisionSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('plan'), steps: z.array(writeStepSchema).min(1).max(AGENT_MAX_STEPS) }),
   z.object({ action: z.literal('reply'), text: shortText }),
 ]);
-const responseSchema = z.object({
+export const responseSchema = z.object({
   newTopic: z.boolean().default(false),
   decision: decisionSchema,
 });
@@ -64,7 +64,7 @@ export const directSave = (text: string) => /^(?:запиши(?:те)?|сохр�
 
 const normalize = (text: string) => text.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
 
-function quotedSchedule(quote: string) {
+export function quotedSchedule(quote: string) {
   const literal = normalize(quote).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp('(?<![\\p{L}\\p{N}:]|\\p{N}[./])' + literal + '(?![\\p{L}\\p{N}:]|[./]\\p{N})', 'u');
 }
