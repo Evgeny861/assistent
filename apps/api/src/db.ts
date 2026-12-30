@@ -1,3 +1,4 @@
+import { configurePolicy, migratePolicy } from './dataPolicy.js';
 import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -210,6 +211,7 @@ const migrations: Migration[] = [
       END;
     `),
   },
+  { version: 12, up: () => migratePolicy(db) },
 ];
 function migrate() {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
@@ -223,14 +225,15 @@ function migrate() {
   tx();
 }
 migrate();
+configurePolicy(db);
 
 export type Entry = {
   id: string; owner_id: string; original_text: string; title: string;
   kind: string; project: string; category_id: string | null; status: string; tags: string;
   ai_state: string; classification_source: Classifier['name'] | null; created_at: string; updated_at: string;
 };
-const INSERT_SQL = `INSERT INTO entries (id,owner_id,original_text,title,kind,project,status,tags,ai_state,classification_source,created_at,updated_at,category_id)
-  VALUES (@id,@owner_id,@original_text,@title,@kind,@project,@status,@tags,@ai_state,@classification_source,@created_at,@updated_at,@category_id)`;
+const INSERT_SQL = `INSERT INTO entries (id,owner_id,original_text,title,kind,project,status,tags,ai_state,classification_source,created_at,updated_at,category_id,data_policy)
+  VALUES (@id,@owner_id,@original_text,@title,@kind,@project,@status,@tags,@ai_state,@classification_source,@created_at,@updated_at,@category_id,CASE WHEN @private THEN 'local-only' ELSE ai_policy(@owner_id) END)`;
 const SELECT_SQL = `SELECT e.id, e.owner_id, e.original_text, e.title, e.kind, e.project, e.category_id, e.status, e.tags,
   e.ai_state, e.classification_source, e.created_at, e.updated_at,
   r.due_at AS reminder_due_at, r.time_zone AS reminder_time_zone, r.status AS reminder_status
@@ -248,6 +251,7 @@ export function addEntry(
   text: string,
   database = db,
   completed?: { classification: Classification; source: Classifier['name'] },
+  privateOnly = false,
 ): Entry {
   const now = new Date().toISOString();
   const classification = completed?.classification;
@@ -266,7 +270,7 @@ export function addEntry(
       .get(owner, categoryKey(completed.classification.project)) as { id: string; name: string } | undefined;
     if (existing) { entry.category_id = existing.id; entry.project = existing.name; }
   }
-  database.prepare(INSERT_SQL).run(entry);
+  database.prepare(INSERT_SQL).run({ ...entry, private: Number(privateOnly) });
   return entry;
 }
 export function closeDb() {

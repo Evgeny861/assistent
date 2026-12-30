@@ -12,11 +12,12 @@ export function getDecision(draft: TelegramDraft) {
   return draft.state.turns.at(-1)?.decision;
 }
 
-export function telegramDrafts(db: Database) {
+export function telegramDrafts(db: Database, privateOnly = false) {
   const select = db.prepare('SELECT revision, message_id, state FROM telegram_drafts WHERE owner_id = ?');
   const replace = db.prepare(`
-    INSERT INTO telegram_drafts (owner_id, revision, state) VALUES (?, ?, ?)
-    ON CONFLICT(owner_id) DO UPDATE SET revision = excluded.revision, message_id = NULL, state = excluded.state
+    INSERT INTO telegram_drafts (owner_id, revision, state, data_policy) VALUES (?, ?, ?, CASE WHEN ? THEN 'local-only' ELSE ai_policy(?) END)
+    ON CONFLICT(owner_id) DO UPDATE SET revision = excluded.revision, message_id = NULL, state = excluded.state,
+      data_policy = CASE WHEN telegram_drafts.data_policy='local-only' THEN 'local-only' ELSE excluded.data_policy END
   `);
   const update = db.prepare('UPDATE telegram_drafts SET state = ? WHERE owner_id = ? AND revision = ?');
   const attach = db.prepare('UPDATE telegram_drafts SET message_id = ? WHERE owner_id = ? AND revision = ?');
@@ -36,7 +37,7 @@ export function telegramDrafts(db: Database) {
       replyContext: previous?.state.replyContext,
       replyTelegramMessageId: previous?.state.replyTelegramMessageId,
     };
-    replace.run(owner, revision, JSON.stringify(state));
+    replace.run(owner, revision, JSON.stringify(state), Number(privateOnly), owner);
     return { revision, state, messageId: null };
   }
 
@@ -77,8 +78,8 @@ export function telegramDrafts(db: Database) {
   });
 
   const schedule = db.prepare(`
-    INSERT INTO reminders (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO reminders (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at, data_policy)
+    VALUES (?, ?, ?, ?, ?, ?, ai_policy(?))
   `);
   const confirmReminder = db.transaction((owner: string, revision: string, chatId: number) => {
     const draft = get(owner);
@@ -104,9 +105,9 @@ export function telegramDrafts(db: Database) {
         if (!updated.changes) { remove.run(owner, revision); return { stale: true } as const; }
       } else {
         const inserted = db.prepare(`INSERT OR IGNORE INTO reminders
-          (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at)
-          VALUES (?, ?, ?, ?, ?, ?)`)
-          .run(target.id, owner, chatId, dueAt, timeZone, dueAt);
+          (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at, data_policy)
+          VALUES (?, ?, ?, ?, ?, ?, ai_policy(?))`)
+          .run(target.id, owner, chatId, dueAt, timeZone, dueAt, owner);
         if (!inserted.changes) { remove.run(owner, revision); return { stale: true } as const; }
       }
       remove.run(owner, revision);
@@ -116,7 +117,7 @@ export function telegramDrafts(db: Database) {
       classification: { title, kind: 'task', tags: [], confidence: 1 },
       source: draft.state.source ?? 'rules',
     });
-    schedule.run(entry.id, owner, chatId, dueAt, timeZone, dueAt);
+    schedule.run(entry.id, owner, chatId, dueAt, timeZone, dueAt, owner);
     remove.run(owner, revision);
     return { expired: false, linked: false, title, dueAt, timeZone } as const;
   });

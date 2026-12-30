@@ -5,6 +5,7 @@ type Task = 'planner' | 'classifier';
 type Failure = 'unavailable' | 'busy' | 'timeout' | 'invalid';
 export type Routing = {
   // Server-side dependencies only. No wire endpoint or model-selected policy.
+  permitted?: () => boolean;
   policy?: 'local-only';
   local?: (task: Task, prompt: string, signal: AbortSignal) => Promise<unknown>;
   timeoutMs?: number;
@@ -20,7 +21,7 @@ export function cloudAllowed(route: Routing = {}) {
   // Unknown settings (including an explicit empty value) fail closed. A call
   // can tighten but never relax process policy.
   const policy = process.env.AI_PROVIDER_POLICY;
-  return route.policy === undefined && (policy === undefined || policy === 'auto') &&
+  return route.permitted?.() === true && route.policy === undefined && (policy === undefined || policy === 'auto') &&
     !!process.env.GEMINI_API_KEY;
 }
 
@@ -54,12 +55,12 @@ export async function generateJson<T>(
     }
   }
   if (!allowCloud || !cloudAllowed(route)) return offline('unavailable');
-  return new GeminiProvider().generateJson(prompt, schema);
+  return new GeminiProvider().generateJson(prompt, schema, route);
 }
 
 class GeminiProvider {
   private readonly key = process.env.GEMINI_API_KEY;
-  async generateJson<T>(prompt: string, schema: z.ZodType<T, z.ZodTypeDef, unknown>): Promise<Generation<T>> {
+  async generateJson<T>(prompt: string, schema: z.ZodType<T, z.ZodTypeDef, unknown>, route: Routing): Promise<Generation<T>> {
     if (!this.key) return offline('unavailable');
     const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
@@ -67,9 +68,9 @@ class GeminiProvider {
     while (attempt < 2) {
       attempt += 1;
       try {
-        if (!cloudAllowed()) return offline('unavailable');
+        if (!cloudAllowed(route)) return offline('unavailable');
         const res = await fetch(endpoint, {
-          method: 'POST',
+          method: 'POST', redirect: 'error',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.key },
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
@@ -85,6 +86,7 @@ class GeminiProvider {
         const data = (await res.json()) as { candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[] };
         const raw = data.candidates?.[0]?.content?.parts?.filter(p => !p.thought).map((p) => p.text || '').join('') || '';
         const json = raw.startsWith('```') ? raw.replace(/^```[a-z]*\n?|```$/g, '').trim() : raw;
+        if (!cloudAllowed(route)) return offline('invalid');
         const parsed = schema.safeParse(JSON.parse(json));
         return parsed.success ? { source: 'gemini', value: parsed.data } : offline('invalid');
       } catch (error) {

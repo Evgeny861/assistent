@@ -1,6 +1,7 @@
 import { Bot, Context, InlineKeyboard } from 'grammy';
 import type { Database } from 'better-sqlite3';
 import type { Routing } from './llmProvider.js';
+import { pinPolicy } from './dataPolicy.js';
 import { directSave, planConversation } from './conversation.js';
 import { getExistingProjects, projectAllowlist } from './classifier.js';
 import { getDecision, TelegramDraft, telegramDrafts } from './telegramDrafts.js';
@@ -44,7 +45,7 @@ export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL, routin
     if (ctx.chat?.type !== 'private' || !ctx.from || !isTelegramUserAllowed(String(ctx.from.id))) return;
     await next();
   });
-  const drafts = telegramDrafts(db);
+  const drafts = telegramDrafts(db, routing?.policy === 'local-only');
   const scheduled = reminders(db);
   let reminderTimeZone = process.env.REMINDER_TIME_ZONE || defaultReminderTimeZone;
   try {
@@ -187,6 +188,10 @@ ${reminder.draft.title}`;
 
   async function respond(ctx: Context, owner: string, draft: TelegramDraft, previous: TelegramDraft | undefined, saveDirectly: boolean) {
     await clearDraftKeyboard(ctx, previous);
+    const pinned = pinPolicy(db, owner, routing);
+    if (draft.state.replyContext !== undefined) pinned.policy = 'local-only';
+    const stored = drafts.get(owner);
+    if (stored?.revision !== draft.revision || JSON.stringify(stored.state) !== JSON.stringify(draft.state)) return;
     const projects = [...new Set([...getExistingProjects(db, owner), ...projectAllowlist])];
     const requestedManagement = /(?:категори|создай|отмет|помет|перенес|перемест|покажи|найди|ищи|список|заверш|архивир|готово|измен[иь]|отмени|напоминан)/iu.test(draft.state.turns.at(-1)?.text ?? '') || draft.state.turns.some((turn) => turn.decision?.action === 'update_entry');
     const candidates = requestedManagement || draft.state.replyContext ? agentCandidates(db, owner) : [];
@@ -215,7 +220,8 @@ ${reminder.draft.title}`;
     // reaching the LLM. Never allow the LLM to override their target/time.
     const state = draft.state.targetReminderVersions && draft.state.source === 'rules'
       ? draft.state
-      : await planConversation(draft.state, projects, reminderTimeZone, candidates, upcoming, routing);
+      : await planConversation(draft.state, projects, reminderTimeZone, candidates, upcoming, pinned);
+    if (state.source === 'gemini' && !pinned.permitted?.()) return;
     const planned = state.turns.at(-1)?.decision;
     if (planned?.action === 'update_entry') {
       const target = candidates.find((c) => c.id === planned.entryId);

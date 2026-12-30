@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import { pinPolicy } from './dataPolicy.js';
 import { generateJson, type Routing, type Source } from './llmProvider.js';
 import { z } from 'zod';
 import { categoryKey, ensureCategory, findCategory, listCategories, validCategoryName } from './categories.js';
@@ -114,8 +115,11 @@ function projectKey(name: string): string {
 export async function classifyEntry(entry: { id: string; owner_id: string; original_text: string; title: string; kind: string; project: string; tags: string; ai_state: string; updated_at: string }, db: Database, route?: Routing): Promise<'done' | 'skipped' | 'failed'> {
   if (entry.ai_state !== 'pending') return 'skipped';
   try {
+    const pinned = pinPolicy(db, entry.owner_id, route);
+    if (!db.prepare(`SELECT 1 FROM entries WHERE owner_id=? AND id=? AND original_text=?
+      AND updated_at=? AND ai_state='pending'`).get(entry.owner_id, entry.id, entry.original_text, entry.updated_at)) return 'skipped';
     const existingProjects = getExistingProjects(db, entry.owner_id);
-    const classified = await classifyNote(entry.original_text, existingProjects, route);
+    const classified = await classifyNote(entry.original_text, existingProjects, pinned);
     if (!classified) return 'failed';
     const { value: result, source } = classified;
     // The AI cannot create arbitrary categories in the background. It can
@@ -129,7 +133,7 @@ export async function classifyEntry(entry: { id: string; owner_id: string; origi
         FROM entries WHERE id = ? AND owner_id = ?`).get(entry.id, entry.owner_id) as {
         ai_state: string; updated_at: string; manual_fields: string; project: string; category_id: string | null;
       } | undefined;
-      if (!fresh || fresh.ai_state !== 'pending' || fresh.updated_at !== entry.updated_at) return 0;
+      if ((source === 'gemini' && !pinned.permitted?.()) || !fresh || fresh.ai_state !== 'pending' || fresh.updated_at !== entry.updated_at) return 0;
       const manual = JSON.parse(fresh.manual_fields) as Record<string, boolean>;
       let category = wanted ? findCategory(db, entry.owner_id, wanted) : undefined;
       if (!category && wanted && approvedByConfig && validCategoryName(wanted) && !manual.project && !manual.category_id) {
@@ -143,10 +147,11 @@ export async function classifyEntry(entry: { id: string; owner_id: string; origi
           project = CASE WHEN json_extract(manual_fields, '$.project') OR json_extract(manual_fields, '$.category_id') THEN project ELSE ? END,
           category_id = CASE WHEN json_extract(manual_fields, '$.project') OR json_extract(manual_fields, '$.category_id') THEN category_id ELSE ? END,
           tags = CASE WHEN json_extract(manual_fields, '$.tags') THEN tags ELSE ? END,
+          data_policy = CASE WHEN ? THEN 'local-only' ELSE data_policy END,
           ai_state = 'done', classification_source = ?, updated_at = ?
         WHERE id = ? AND owner_id = ? AND ai_state = 'pending' AND updated_at = ?
       `).run(result.title, result.kind, chosen?.name ?? fresh.project, chosen?.id ?? fresh.category_id,
-        tags, source, now, entry.id, entry.owner_id, entry.updated_at);
+        tags, Number(route?.policy === 'local-only'), source, now, entry.id, entry.owner_id, entry.updated_at);
       return res.changes;
     })();
     return applied > 0 ? 'done' : 'skipped';

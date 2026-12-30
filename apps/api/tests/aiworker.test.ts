@@ -22,6 +22,7 @@ test('AI worker: crash recovery, backoff without fast retries, max attempts, con
   const dir = mkdtempSync(join(tmpdir(), 'ideaflow-ai-test-'));
   process.env.DB_PATH = join(dir, 'ai.db');
   process.env.GEMINI_API_KEY = 'test-key';
+  process.env.AI_CLOUD_OWNER_ID = '9';
   let geminiAvailable = false;
   t.mock.method(globalThis, 'fetch', async () => {
     if (!geminiAvailable) return new Response(null, { status: 404 });
@@ -33,7 +34,7 @@ test('AI worker: crash recovery, backoff without fast retries, max attempts, con
   const { classifyEntry } = await import('../src/classifier.js');
   t.after(() => { closeDb(); rmSync(dir, { recursive: true, force: true }); });
 
-  const ins = db.prepare('INSERT INTO entries (id,owner_id,original_text,title,kind,project,status,tags,ai_state,ai_attempts,next_ai_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)');
+  const ins = db.prepare('INSERT INTO entries (id,owner_id,original_text,title,kind,project,status,tags,ai_state,ai_attempts,next_ai_at,created_at,updated_at,data_policy) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,ai_policy(\'9\'))');
   type Row = { id: string; owner_id: string; original_text: string; title: string; kind: string; project: string; tags: string; classification_source: string | null; ai_state: string; ai_attempts: number; next_ai_at: string; created_at: string; updated_at: string };
   const getRow = (id: string) => db.prepare('SELECT * FROM entries WHERE id = ?').get(id) as Row | undefined;
 

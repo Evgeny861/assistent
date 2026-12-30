@@ -10,7 +10,7 @@ const value = { title: 'Каталог', kind: 'idea', confidence: 1 };
 const draft = { decision: { action: 'draft', classification: value } };
 const plan = (route: Routing, text = note) =>
   planConversation({ originalText: text, turns: [{ text }] }, [], 'UTC', [], [], route);
-const generate = (route: Routing) => generateJson('classifier', note, classificationSchema, route);
+const generate = (route: Routing) => generateJson('classifier', note, classificationSchema, { permitted: () => true, ...route });
 
 test('planner and classifier share policy, schema and trusted provenance', async t => {
   process.env.GEMINI_API_KEY = 'synthetic';
@@ -35,7 +35,7 @@ test('planner and classifier share policy, schema and trusted provenance', async
   assert.doesNotMatch(JSON.stringify([first, classified]), /private-sentinel/);
   assert.equal(cloud, 0);
 
-  const down: Routing = { local: async () => ({ status: 'unavailable' }) };
+  const down: Routing = { permitted: () => true, local: async () => ({ status: 'unavailable' }) };
   assert.equal((await classifyNote(note, [], down))?.source, 'gemini');
   answer = draft;
   const next = await planConversation(first, [], 'UTC', [], [], down);

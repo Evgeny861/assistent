@@ -9,7 +9,6 @@ import { z } from 'zod';
 import { db, listEntries, addEntry, closeDb } from './db.js';
 import { categoryById, deleteCategory, ensureCategory, listCategories, renameCategory, validCategoryName } from './categories.js';
 import { isTelegramUserAllowed, resolveOwner } from './auth.js';
-import { cloudAllowed } from './llmProvider.js';
 import { KINDS } from './classifier.js';
 import { RateLimiter } from './rateLimit.js';
 import { AiWorker } from './aiWorker.js';
@@ -138,9 +137,9 @@ app.delete('/api/categories/:id', async (req, reply) => {
 });
 
 app.post('/api/entries', async (req, reply) => {
-  const body = z.object({ text: z.string().trim().min(1).max(10000) }).safeParse(req.body);
+  const body = z.object({ text: z.string().trim().min(1).max(10000), policy: z.literal('local-only').optional() }).safeParse(req.body);
   if (!body.success) return reply.code(400).send({ error: 'Некорректный текст' });
-  const entry = addEntry((req as typeof req & { ownerId: string }).ownerId, body.data.text);
+  const entry = addEntry((req as typeof req & { ownerId: string }).ownerId, body.data.text, db, undefined, body.data.policy === 'local-only');
   // The entry is committed synchronously. Wake the AiWorker so the new entry
   // is classified promptly; the periodic tick covers crash recovery.
   aiWorker.kick();
@@ -201,7 +200,7 @@ if (existsSync(webRoot)) {
 }
 
 await app.listen({ host: process.env.HOST || '127.0.0.1', port: Number(process.env.PORT || 3000) });
-app.log.info(`IdeaFlow listening (classifier: ${cloudAllowed() ? 'gemini' : 'rules'}, devBypass: ${devMode ? 'ON' : 'off'})`);
+app.log.info(`IdeaFlow listening (classifier: per-request policy, devBypass: ${devMode ? 'ON' : 'off'})`);
 
 if (token) {
   bot = startTelegramBot({ token, db, log: app.log, webOrigin: process.env.WEB_ORIGIN });

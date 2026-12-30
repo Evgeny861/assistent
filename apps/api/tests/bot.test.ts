@@ -97,6 +97,7 @@ async function waitFor(check: () => boolean, description: string) {
 test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsolete buttons', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ideaflow-bot-test-'));
   process.env.DB_PATH = join(dir, 'bot.db');
+  process.env.AI_CLOUD_OWNER_ID = '111';
   process.env.GEMINI_API_KEY = 'test-gemini-key';
   process.env.TELEGRAM_ALLOWED_USER_IDS = '111,333';
   const { db, closeDb } = await import('../src/db.js');
@@ -126,6 +127,7 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
     if (!String(input).startsWith('https://generativelanguage.googleapis.com/')) return realFetch(input, init);
     const body = JSON.parse(String(init?.body));
     const data = JSON.parse(body.contents[0].parts[0].text.split('\n').at(-1));
+    assert.equal(Object.hasOwn(data, "replyContext"), false);
     const latest = data.turns.at(-1).text;
     const reminder = aiReminders.get(latest);
     const payload = reminder
@@ -538,12 +540,12 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   // forwarded text, even if the LLM tries to select one.
   const duplicate = randomUUID();
   db.prepare(`INSERT INTO entries (id, owner_id, original_text, title, kind, project, status, tags,
-      ai_state, classification_source, created_at, updated_at, category_id)
+      ai_state, classification_source, created_at, updated_at, category_id,data_policy)
     SELECT ?, owner_id, original_text, title, kind, project, status, tags,
-      ai_state, classification_source, created_at, updated_at, category_id FROM entries WHERE id = ?`)
+      ai_state, classification_source, created_at, updated_at, category_id,data_policy FROM entries WHERE id = ?`)
     .run(duplicate, linked.id);
-  db.prepare(`INSERT INTO reminders (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at)
-    SELECT ?, owner_id, chat_id, due_at, time_zone, due_at FROM reminders WHERE entry_id = ?`)
+  db.prepare(`INSERT INTO reminders (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at,data_policy)
+    SELECT ?, owner_id, chat_id, due_at, time_zone, due_at,data_policy FROM reminders WHERE entry_id = ?`)
     .run(duplicate, linked.id);
   const ambiguous = privateText(123, 111, 'перенеси на послезавтра');
   (ambiguous.message as Record<string, unknown>).reply_to_message = {
@@ -712,6 +714,7 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   queue.push(press(141, 111, localDraft.message_id, confirm), press(142, 111, localDraft.message_id, confirm));
   await waitFor(() => calls.some(call => call.callback_query_id === '142'), 'duplicate processed');
   assert.equal(proposals, 1);
+  assert.equal(db.prepare("SELECT data_policy FROM entries WHERE classification_source='local'").pluck().get(), 'local-only');
   assert.equal(entries().length, count + 1);
   assert.equal((entries().at(-1) as { classification_source: string }).classification_source, 'local');
   assert.doesNotMatch(JSON.stringify(calls), /private-sentinel/);
