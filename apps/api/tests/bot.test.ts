@@ -89,8 +89,8 @@ type TelegramRequest = {
 };
 
 async function waitFor(check: () => boolean, description: string) {
-  const deadline = Date.now() + 5000;
-  while (!check() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  const deadline = performance.now() + 5000;
+  while (!check() && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(check(), description);
 }
 
@@ -561,6 +561,9 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   const saved = addEntry('111', 'Проверить фильтр под мойкой', db, { classification: {
     title: 'Проверить фильтр под мойкой', kind: 'task', project: 'Дом', tags: [], confidence: 1,
   }, source: 'rules' });
+  // Anchor the Wednesday/Thursday reminder scenarios on Monday. Keep real
+  // polling timers and a monotonic waitFor deadline independent of mock Date.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-16T09:00:00Z') });
   const beforeLinkCount = entries().length;
   const quotedSearch = privateText(124, 111, 'Поставь для этой записи напоминание на среду на 11', 90007);
   (quotedSearch.message as Record<string, unknown>).reply_to_message = {
