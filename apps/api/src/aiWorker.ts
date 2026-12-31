@@ -38,7 +38,7 @@ export interface TestLocalClassifier {
   infer(grant:Readonly<Issued>, text:string):Promise<{lease:string; reservation:string; value:unknown}>;
 }
 
-async function bounded<T>(call:Promise<T>, ms:number) {
+export async function bounded<T>(call:Promise<T>, ms:number) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([call,new Promise<never>((_,reject)=>{

@@ -2,7 +2,9 @@ import { isTelegramUserAllowed } from './auth.js';
 import { localPlanner } from './localPlanner.js';
 import { searchMemory } from './memory.js';
 import { deriving } from './dataPolicy.js';
-import { randomUUID } from 'node:crypto';
+import { bounded } from './aiWorker.js';
+import { localJobs, uuid, type Offer, type Issued } from './localJobs.js';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import { findCategory, ensureCategory } from './categories.js';
 import { addEntry } from './db.js';
@@ -170,6 +172,21 @@ function ownerEpoch(db: Database, owner: string) {
 // Synthetic adapter only. The caller authenticates the private chat and owns
 // the draft revision, clock, timezone and preview message ID.
 export function prepareLocalPreview(db: Database, owner: string, revision: string, zone: string, query = '') {
+  const standalone = () => !db.prepare("SELECT 1 FROM local_jobs WHERE owner=? AND task='planner' AND target=?")
+    .get(owner,revision);
+  const p = buildPreview(db,owner,revision,zone,query);
+  if (!p || !standalone()) return;
+  return {prompt:p.prompt, preview(response:string) {
+    const view=p.preview(response);
+    if (!view) return;
+    return {revision:view.revision,state:view.state,install(messageId:number){
+      if (db.inTransaction) return false;
+      return db.transaction(()=>standalone() && view.apply(messageId)===1).immediate();
+    }};
+  }};
+}
+
+function buildPreview(db: Database, owner: string, revision: string, zone: string, query: string) {
   if (db.inTransaction || !isTelegramUserAllowed(owner) || !/^[1-9]\d{0,15}$/.test(owner)) return;
   const read = () => db.prepare(`SELECT state FROM telegram_drafts WHERE owner_id=? AND revision=?
     AND message_id IS NULL AND data_policy='local-only'`).pluck().get(owner, revision);
@@ -191,7 +208,7 @@ export function prepareLocalPreview(db: Database, owner: string, revision: strin
     ids:memory?.hits.map(hit => hit.id) ?? []});
   if (!planner || !current()) return;
 
-  return {prompt:planner.prompt, preview(response: string) {
+  return {prompt:planner.prompt, current, epoch, expiresAt, preview(response: string) {
     const plan = planner.parse(response);
     if (!plan?.requiresPreview || !current()) return;
     const next = randomUUID();
@@ -200,14 +217,64 @@ export function prepareLocalPreview(db: Database, owner: string, revision: strin
       originalText:text, turns:[{text,sentAt,decision:plan.decision}], source:'local',
       reminder:plan.reminder, targetVersions:plan.targetVersions, expiresAt, localPreviewEpoch:epoch+1,
     } satisfies ConversationState);
-    return {revision:next, state:JSON.parse(encoded) as ConversationState, install(messageId: number) {
-      if (db.inTransaction || !Number.isSafeInteger(messageId) || messageId <= 0) return false;
-      return db.transaction(() => {
-        if (!current()) return false;
-        return db.prepare(`UPDATE telegram_drafts SET revision=?, message_id=?, state=?
-          WHERE owner_id=? AND revision=? AND message_id IS NULL AND data_policy='local-only'`)
-          .run(next, messageId, encoded, owner, revision).changes === 1;
-      }).immediate();
+    return {revision:next, state:JSON.parse(encoded) as ConversationState, apply(messageId: number) {
+      if (!db.inTransaction || !Number.isSafeInteger(messageId) || messageId <= 0 || !current()) return 0;
+      return db.prepare(`UPDATE telegram_drafts SET revision=?, message_id=?, state=?
+        WHERE owner_id=? AND revision=? AND message_id IS NULL AND data_policy='local-only'`)
+        .run(next, messageId, encoded, owner, revision).changes;
     }};
   }};
+}
+
+// Injected test peer only. The caller authenticates the private chat and peer.
+// The preview reference is supplied by the trusted fixture, never by the model.
+export interface PlannerFixture {
+  owner:string; device:string; boot:string; timeoutMs:number;
+  admit(offer:Readonly<Offer>):Promise<{lease:string;status:'busy'|'unavailable'|'ready';reservation?:string}>;
+  infer(key:Readonly<Issued>,prompt:string):Promise<{lease:string;reservation:string;raw:string}>;
+  reference(revision:string):{owner:string;revision:string;messageId:number}|undefined;
+}
+
+export async function runPlannerJob(db:Database, owner:string, revision:string, zone:string,
+  query:string, peer:PlannerFixture) {
+  const {device,boot,timeoutMs}=peer;
+  const authorized=()=>peer.owner===owner && peer.device===device && peer.boot===boot && isTelegramUserAllowed(owner);
+  if(db.inTransaction || !authorized() || !uuid(device) || !uuid(boot) ||
+    !Number.isSafeInteger(timeoutMs) || timeoutMs<1 || timeoutMs>10000) return 'refused';
+  const p=buildPreview(db,owner,revision,zone,query);
+  if(!p) return 'refused';
+  const jobs=localJobs(db);
+  const prior=db.prepare("SELECT job FROM local_jobs WHERE owner=? AND task='planner' AND target=?")
+    .pluck().get(owner,revision) as string|undefined;
+  const job=prior ? jobs.lookup(owner,prior) : jobs.enqueue(owner,'planner',revision,p.expiresAt);
+  if(!job || job.scope!==p.epoch || job.deadline!==p.expiresAt || !p.current()) return 'refused';
+  const offer=jobs.offer(job,device,boot);
+  if(!offer) return 'refused';
+  let issued:Issued|undefined;
+  try {
+    const grant=await bounded(peer.admit(Object.freeze({...offer})),timeoutMs);
+    if(!authorized() || !p.current() || grant.lease!==offer.lease) return 'refused';
+    const reservation=grant.reservation;
+    if(grant.status!=='ready' || !reservation || !uuid(reservation))
+      return jobs.busy(offer) ? 'deferred' : 'refused';
+    try { issued=jobs.issue(offer,reservation); } catch { return 'unknown'; }
+    if(!issued) return 'refused';
+    if(!authorized() || !p.current()) return 'unknown';
+    const answer=await bounded(peer.infer(Object.freeze({...issued}),p.prompt),timeoutMs);
+    if(!authorized() || answer.lease!==issued.lease || answer.reservation!==reservation) return 'unknown';
+    const view=p.preview(answer.raw);
+    if(!view) return 'unknown';
+    const ref=peer.reference(view.revision);
+    if(!ref || ref.owner!==owner || ref.revision!==view.revision) return 'unknown';
+    const message=ref.messageId;
+    if(!message || !authorized()) return 'unknown';
+    const digest=createHash('sha256').update(JSON.stringify([issued.job,reservation,view.revision,message,answer.raw])).digest('hex');
+    if(jobs.complete(issued,digest,()=>view.apply(message))!=='completed') return 'unknown';
+    issued=undefined;
+    return 'installed';
+  } catch {
+    return issued ? 'unknown' : 'refused';
+  } finally {
+    if(issued) try { jobs.unknown(issued); } catch { /* issued remains a durable fence */ }
+  }
 }
