@@ -12,8 +12,9 @@ type Config=Pick<Offer,'owner'|'device'|'boot'|'task'> & {
 };
 
 export function initLabWorker(db:Database){
-  db.exec(`CREATE TABLE lab_attempts(job TEXT PRIMARY KEY, nonce TEXT UNIQUE NOT NULL,
-    reservation TEXT UNIQUE NOT NULL, started INTEGER NOT NULL DEFAULT 0) STRICT`);
+  db.exec(`CREATE TABLE lab_attempts(job TEXT NOT NULL, epoch INTEGER NOT NULL,
+    nonce TEXT UNIQUE NOT NULL, lease TEXT UNIQUE NOT NULL, busy INTEGER NOT NULL DEFAULT 0,
+    reservation TEXT UNIQUE, started INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job,epoch)) STRICT`);
 }
 
 export async function pollOnce(db:Database,c:Config){
@@ -50,13 +51,27 @@ export async function pollOnce(db:Database,c:Config){
     const offer=Object.freeze(labOffer.parse(JSON.parse(poll.body)));
     deadline=Math.min(deadline,offer.deadline);
     if(offer.owner!==owner||offer.device!==device||offer.boot!==boot||offer.task!==task||
-      left()<1 || db.prepare('SELECT 1 FROM lab_attempts WHERE job=?').get(offer.job)) return 'refused';
+      left()<1 || db.inTransaction || !Number.isSafeInteger(offer.epoch)) return 'refused';
+    const {job,epoch,nonce,lease}=offer;
+    // One autocommit statement serializes contenders. A claim alone fences every
+    // later epoch unless the peer acknowledged a definite pre-reservation busy.
+    const claim=db.prepare(`INSERT INTO lab_attempts(job,epoch,nonce,lease)
+      SELECT ?,?,?,? WHERE NOT EXISTS (
+        SELECT 1 FROM lab_attempts WHERE job=? AND (busy=0 OR epoch>=?)
+      ) ON CONFLICT DO NOTHING`);
+    if(claim.run(job,epoch,nonce,lease,job,epoch).changes!==1) return 'refused';
+    if(left()<1) return 'unknown';
     const reservation=c.reserve(offer);
-    if(reservation==='busy')
-      return (await post('decide',{...offer,status:'busy'})).status===202?'busy':'unknown';
-    z.string().uuid().parse(reservation);
     if(db.inTransaction || left()<1) return 'unknown';
-    db.prepare('INSERT INTO lab_attempts(job,nonce,reservation) VALUES(?,?,?)').run(offer.job,offer.nonce,reservation);
+    const match='WHERE job=? AND epoch=? AND nonce=? AND busy=0 AND reservation IS NULL';
+    if(reservation==='busy'){
+      const ack=await post('decide',{...offer,status:'busy'});
+      if(ack.status!==202 || left()<1 || db.inTransaction) return 'unknown';
+      return db.prepare('UPDATE lab_attempts SET busy=1 '+match).run(job,epoch,nonce).changes===1?'busy':'unknown';
+    }
+    z.string().uuid().parse(reservation);
+    if(db.prepare('UPDATE lab_attempts SET reservation=? '+match).run(reservation,job,epoch,nonce).changes!==1)
+      return 'unknown';
     const grant={...offer,reservation};
     const delivery=await post('decide',{...grant,status:'ready'});
     if(delivery.status!==200) return 'unknown';
