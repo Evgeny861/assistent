@@ -89,7 +89,41 @@ test('memory across migrations, categories, owners, policies and reopen', async 
     assert.equal(search('local').hits[0].id,privateId);
     assert.deepEqual(search('cloud').hits,[]);
     const before=search('local').hits;
+    const examples=['йога','и\u0306ога','Кафе\u0301','кафе','ab\u0301cd','ab\u200Dcd','\u{1E900}','Ёлка'];
+    const ids=examples.map(v=>addEntry('11',v,prev).id);
+    const hidden=addEntry('11','и\u0306ога',prev,undefined,true);
+    addEntry('22','и\u0306ога',prev);
+    const queries=['йога','и\u0306ога','кафе','ab','cd','\u{1E922}','е\u0308лка'];
+    const results=(conn:Database.Database)=>queries.map(q=>searchMemory(conn,'11',q,'local')!.hits);
+    const baseline=results(prev);
     prev.transaction(()=>migrateMemory(prev))();
+    assert.equal(searchMemory(prev,'11','йога','local')!.engine,'fts5');
+    assert.equal(searchMemory(prev,'11','\u{1E922}','local')!.engine,'scan');
+    assert.deepEqual(results(prev),baseline);
+    const same=(q:string,expected:string[])=>{
+      const hits=searchMemory(prev,'11',q,'cloud')!.hits;
+      assert.deepEqual(hits.map(h=>h.id).sort(),expected.slice().sort());
+    };
+    same('ЙОГА',ids.slice(0,2));
+    same('и\u0306ога',ids.slice(0,2));
+    same('кафе',ids.slice(2,4));
+    same('ab',ids.slice(4,6));
+    same('cd',ids.slice(4,6));
+    same('\u{1E922}',[ids[6]]);
+    same('е\u0308лка',[ids[7]]);
+    assert.ok(baseline[0].some(h=>h.id===hidden.id));
+    const extra=addEntry('11','ab\u200Dcd',prev);
+    same('cd',[ids[4],ids[5],extra.id]);
+    prev.prepare('UPDATE entries SET title=?,original_text=? WHERE id=?').run('и\u0306ога','и\u0306ога',extra.id);
+    same('йога',[ids[0],ids[1],extra.id]);
+    same('cd',ids.slice(4,6));
+    prev.prepare('DELETE FROM entries WHERE id=?').run(extra.id);
+    const reopened=new Database(copy);
+    try {
+      configurePolicy(reopened);
+      assert.deepEqual(results(reopened),baseline);
+    } finally {reopened.close();}
+
     prev.pragma('query_only=ON');
     assert.equal(search('local').engine,'fts5');
     assert.deepEqual(search('local').hits,before);

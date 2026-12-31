@@ -56,10 +56,19 @@ const scope=` WHERE e.owner_id=@owner AND (e.category_id IS NULL OR c.id IS NOT 
   AND (@cloud=0 OR (e.data_policy='cloud-eligible' AND ai_policy(e.owner_id)='cloud-eligible'
     AND (e.category_id IS NULL OR c.data_policy='cloud-eligible')))`;
 const order=' ORDER BY e.updated_at DESC,e.id ASC';
-const indexed=fields+` JOIN memory_keys k ON k.entry_id=e.id JOIN memory_fts ON memory_fts.rowid=k.n`+
-  scope+' AND memory_fts MATCH @match'+order;
+// unicode61 cannot exclude matches in arbitrary Unicode. Keep all rows
+// outside its proven subset in the same scoped, ordered candidate stream.
+// GLOB stops at NUL, so check that separately. EXISTS avoids duplicate hits.
+const indexed=fields+scope+` AND (
+  EXISTS (SELECT 1 FROM memory_keys k JOIN memory_fts ON memory_fts.rowid=k.n
+          WHERE k.entry_id=e.id AND memory_fts MATCH @match)
+  OR e.title GLOB @other OR e.original_text GLOB @other OR c.name GLOB @other
+  OR instr(e.title,char(0)) OR instr(e.original_text,char(0)) OR instr(c.name,char(0))
+)`+order;
 const scan=fields+scope+order;
-const words=(s:string)=>s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+function* words(s:string) {
+  for(const match of s.normalize('NFC').matchAll(/[\p{L}\p{N}]+/gu)) yield match[0].toLowerCase();
+}
 
 // Internal read only. Owner must come from authenticated server state.
 // No global term frequencies, scores, offsets, corpus counts or implicit provider call.
@@ -70,9 +79,9 @@ export function searchMemory(db:Database,owner:string,query:string,mode:'local'|
   if(!terms.length || terms.length>8 || terms.some(t=>t.length>48)) return;
   return db.transaction(()=>{
     const epoch=db.prepare('SELECT epoch FROM ai_scope WHERE owner_id=?').pluck().get(owner);
-    const fts=supportsIndex(db) && !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_fts'").get();
+    const fts=terms.every(t=>/^[a-zа-яё0-9]+$/u.test(t)) && supportsIndex(db) && !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_fts'").get();
     const params={owner,cloud:Number(mode==='cloud')};
-    const rows=fts ? db.prepare(indexed).iterate({...params,match:terms.map(t=>'"'+t+'"').join(' AND ')})
+    const rows=fts ? db.prepare(indexed).iterate({...params,other:'*[^ -~А-Яа-яЁё]*',match:terms.map(t=>'"'+t+'"').join(' AND ')})
       : db.prepare(scan).iterate(params);
     const hits:Hit[]=[];
     for(const item of rows){
@@ -80,16 +89,17 @@ export function searchMemory(db:Database,owner:string,query:string,mode:'local'|
       const pending=new Set(terms);
       for(const part of [row.title,row.category,body]){
         if(!part) continue;
-        for(const token of part.matchAll(/[\p{L}\p{N}]+/gu)){
-          pending.delete(token[0].toLowerCase());
+        for(const token of words(part)){
+          pending.delete(token);
           if(!pending.size) break;
         }
         if(!pending.size) break;
       }
       if(pending.size) continue;
-      const offset=body.toLowerCase().indexOf(terms[0]);
+      const normalized=body.normalize('NFC');
+      const offset=normalized.toLowerCase().indexOf(terms[0]);
       const start=Math.max(0,offset-48);
-      const snippet=body.slice(start,start+200).replace(/\s+/gu,' ').trim().replace(/[\uD800-\uDFFF]/gu,"�");
+      const snippet=normalized.slice(start,start+200).replace(/\s+/gu,' ').trim().replace(/[\uD800-\uDFFF]/gu,"�");
       hits.push({...row,title:Array.from(row.title).slice(0,120).join(""),source:'entries',snippet});
       if(hits.length===8) break;
     }
