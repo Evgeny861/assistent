@@ -733,6 +733,36 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   assert.equal(entries().length,count+2);
   assert.equal(proposals,1);
 
+  const {runPlannerJob,deliverPreview}=await import('../src/telegramDrafts.js');
+  const privateDrafts=telegramDrafts(db,true);
+  const input=privateDrafts.begin('111','Запиши маршрут');
+  assert.equal(await runPlannerJob(db,'111',input.revision,'Europe/Moscow','',{
+    owner:'111',boot:randomUUID(),device:randomUUID(),timeoutMs:5000,
+    async admit({lease}){return {lease,status:'ready',reservation:randomUUID()};},
+    async infer({lease,reservation}){return {lease,reservation,raw:JSON.stringify({
+      decision:{action:'draft',classification:{title:'Маршрут',kind:'note',confidence:1}}})};}
+  }),'pending');
+  const rev=privateDrafts.get('111')!.revision;
+  const saveButton=`draft:${rev}:s`;
+  let actualId=0;
+  const previewDeliveryResult=await deliverPreview(db,'111',rev,async ({owner,revision,nonce,state})=>{
+    const message=await bot.api.sendMessage(Number(owner),'Предпросмотр · '+state.originalText);
+    actualId=message.message_id;
+    queue.push(privateText(147,111,'да'),press(148,111,actualId,saveButton));
+    await waitFor(()=>calls.some(call=>call.callback_query_id==='148'),'before activation');
+    if(message.chat.type!=='private') return;
+    return {owner:String(message.chat.id),chatType:message.chat.type,messageId:message.message_id,revision,nonce};
+  });
+  assert.equal(previewDeliveryResult,'installed');
+  assert.equal(entries().length,count+2);
+  assert.equal(privateDrafts.get('111')!.messageId,actualId);
+  await bot.api.editMessageReplyMarkup(111,actualId,{reply_markup:{inline_keyboard:[
+    [{text:'Сохранить',callback_data:saveButton}]]}});
+  queue.push(press(149,111,actualId,saveButton),press(150,111,actualId,saveButton));
+  await waitFor(()=>calls.some(call=>call.callback_query_id==='150'),'durable proposal confirmed once');
+  assert.equal(entries().length,count+3);
+  assert.equal(proposals,1);
+
 });
 
 
