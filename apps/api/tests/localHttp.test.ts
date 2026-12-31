@@ -232,4 +232,97 @@ test('outbound synthetic worker over HTTP',async t=>{
       c=open();
     }
   });
+  const {pollOnce,initLabWorker}=await import('../src/labWorker.js');
+  for(const mode of ['ok','busy','mismatch','lost','beforeReserve','afterReserve','busyLost']) await t.test('outbound '+mode,async sub=>{
+    const path=join(dir,'outbound-'+mode);
+    await db.backup(path);
+    const c=new Database(path);
+    configurePolicy(c);
+    initLabPermits(c);
+    const peer={owner:'11',device:randomUUID(),boot:randomUUID(),task:'planner' as const};
+    assert.ok(changeLabPermit(c,0,{...peer,fingerprint256:new X509Certificate(client.cert).fingerprint256}));
+    const app=Fastify({https:{...server,ca,requestCert:true,rejectUnauthorized:true}});
+    let replay:string|undefined;
+    let release!:()=>void,arrivals=0;
+    const barrier=new Promise<void>(resolve=>{release=resolve;});
+    app.addHook('onSend',async(req,res,data)=>{
+      if(mode==='ok' && req.url.endsWith('/poll') && arrivals<2){
+        if(++arrivals===2) release();
+        await barrier;
+      }
+      if(mode==='busyLost' && req.url.endsWith('/decide')) res.code(503);
+      if(req.url.endsWith('/poll') && replay){
+        res.code(200);
+        return replay;
+      }
+      if(mode==='mismatch' && req.url.endsWith('/decide') && res.statusCode===200)
+        return JSON.stringify({...JSON.parse(String(data)),reservation:randomUUID()});
+      return data;
+    });
+    const secret=randomBytes(32).toString('hex');
+    const planner=loopbackPlanner(app,{owner:peer.owner,device:peer.device,boot:peer.boot},secret,1800,pinLabPermit(c));
+    const port=Number(new URL(await app.listen({host:'127.0.0.1',port:0})).port);
+    const journal=path+'.worker';
+    let worker=new Database(journal);
+    initLabWorker(worker);
+    sub.after(async()=>{await app.close();worker.close();c.close();});
+    const {revision}=telegramDrafts(c,true).begin('11','Запиши маркер');
+    const pending=runPlannerJob(c,'11',revision,'Europe/Moscow','',planner);
+    let calls=0,reserves=0,committed=false;
+    let witnessed=false;
+    const once=(connection=worker)=>pollOnce(connection,{...peer,port,ca,...client,secret,
+      reserve(offer){
+        reserves++;
+        replay=JSON.stringify(offer);
+        const check=new Database(journal,{readonly:true});
+        witnessed=!!check.prepare('SELECT 1 FROM lab_attempts WHERE job=? AND epoch=? AND reservation IS NULL AND busy=0')
+          .get(offer.job,offer.epoch);
+        check.close();
+        if(mode==='beforeReserve') throw Error('before synthetic effect');
+        const reservation=randomUUID();
+        if(mode==='afterReserve') throw Error('lost synthetic reservation response');
+        return (mode==='busy'||mode==='busyLost') && reserves===1?'busy':reservation;
+      },
+      infer(text){
+        calls++;
+        const observer=new Database(journal,{readonly:true});
+        committed=observer.prepare('SELECT started FROM lab_attempts ORDER BY epoch DESC').pluck().get()===1 && text.includes('маркер');
+        observer.close();
+        if(mode==='lost') throw Error('simulated crash before result');
+        return JSON.stringify({decision:{action:'draft',classification:{title:'План',kind:'note',confidence:1}}});
+      }
+    });
+    if(mode==='ok'){
+      const rival=new Database(journal);
+      try {
+        assert.deepEqual((await Promise.all([once(),once(rival)])).sort(),['refused','submitted']);
+      } finally { rival.close(); }
+    } else assert.equal(await once(),mode==='busy'?'busy':'unknown');
+    assert.ok(witnessed && replay && !replay.includes('маркер'));
+    const outcome=await pending;
+    if(mode==='ok') assert.equal(outcome,'pending');
+    if(mode.startsWith('busy')) assert.equal(outcome,'deferred');
+    if(mode==='mismatch'||mode==='lost') assert.equal(outcome,'unknown');
+    worker.close();worker=new Database(journal);
+    assert.equal(await once(),'refused');
+    assert.equal(reserves,1);
+    const old=JSON.parse(replay);
+    if(mode==='busy'){
+      replay=undefined;
+      const future=Date.now()+36000;
+      const clock=sub.mock.method(Date,'now',()=>future);
+      try {
+        const retry=runPlannerJob(c,'11',revision,'Europe/Moscow','',planner);
+        assert.equal(await once(),'submitted');
+        assert.equal(await retry,'pending');
+        assert.equal(reserves,2);
+        assert.ok(JSON.parse(replay!).epoch>old.epoch);
+      } finally { clock.mock.restore(); }
+    }
+    replay=JSON.stringify({...old,epoch:old.epoch+2,nonce:randomUUID(),lease:randomUUID()});
+    assert.equal(await once(),'refused');
+    assert.equal(reserves,mode==='busy'?2:1);
+    assert.equal(calls,['ok','busy','lost'].includes(mode)?1:0);
+    assert.equal(committed,calls===1);
+  });
 });
