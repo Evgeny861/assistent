@@ -1,3 +1,4 @@
+import {initLabPermits,changeLabPermit,pinLabPermit} from '../src/labPermits.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
@@ -119,7 +120,7 @@ test('outbound synthetic worker over HTTP',async t=>{
   const {execFileSync}=await import('node:child_process');
   const {readFileSync,writeFileSync}=await import('node:fs');
   const {X509Certificate}=await import('node:crypto');
-  const {request}=await import('node:https');
+  const {request,Agent}=await import('node:https');
   const ssl=(...args:string[])=>execFileSync('openssl',args,{cwd:dir,stdio:'ignore'});
   const read=(name:string)=>readFileSync(join(dir,name));
   function credentials(name:string,self=false){
@@ -142,16 +143,28 @@ test('outbound synthetic worker over HTTP',async t=>{
     let c=open();
     const peer={owner:'11',device:randomUUID(),boot:randomUUID()};
     const permit=Object.freeze({...peer,task:'planner' as const,fingerprint256:new X509Certificate(client.cert).fingerprint256});
-    let revoked=false;
+    initLabPermits(c);
+    const admin=open(), reader=open();
+    const agent=new Agent({keepAlive:true,maxSockets:1});
+    sub.after(()=>{agent.destroy();admin.close();reader.close();});
+    assert.equal(pinLabPermit(reader)(),undefined);
+    assert.ok(changeLabPermit(admin,0,permit));
+    const rotated={...permit,fingerprint256:new X509Certificate(foreign.cert).fingerprint256};
+    assert.equal(changeLabPermit(c,0,rotated),false);
+    assert.equal(changeLabPermit(c,1,{...rotated,owner:'22'}),false);
+    const revoked=mode!=='success';
+    const revoke=()=>assert.ok(changeLabPermit(admin,1,permit,true));
+    let reused=false;
     const secret=randomBytes(32).toString('hex');
     const app=Fastify({https:{...server,ca,requestCert:true,rejectUnauthorized:true}});
-    const planner=loopbackPlanner(app,peer,secret,1800,()=>revoked?undefined:permit);
+    const planner=loopbackPlanner(app,peer,secret,1800,pinLabPermit(reader));
     const url=await app.listen({host:'127.0.0.1',port:0});
     sub.after(async()=>{await app.close();c.close();});
-    const post=(phase:string,data:unknown,creds=client,servername?:string)=>new Promise<{status:number;text:string}>((resolve,reject)=>{
-      const req=request(url+'/lab/classifier/'+phase,{method:'POST',agent:false,...creds,ca,servername,
+    const post=(phase:string,data:unknown,creds=client,servername?:string,base=url)=>new Promise<{status:number;text:string}>((resolve,reject)=>{
+      const req=request(base+'/lab/classifier/'+phase,{method:'POST',agent,...creds,ca,servername,
         rejectUnauthorized:true,headers:{authorization:'Bearer '+secret,'content-type':'application/json',
           'x-forwarded-client-cert':permit.fingerprint256}},res=>{
+        reused=req.reusedSocket;
         let text='';
         res.setEncoding('utf8').on('data',chunk=>text+=chunk).on('end',()=>resolve({status:res.statusCode!,text}));
       });
@@ -167,7 +180,7 @@ test('outbound synthetic worker over HTTP',async t=>{
     const {revision}=telegramDrafts(c,true).begin('11','Запиши маркер');
     const infer=planner.infer;
     planner.infer=async(g,p)=>{
-      if(mode==='issued') revoked=true;
+      if(mode==='issued') revoke();
       return infer(g,p);
     };
     const run=()=>runPlannerJob(c,'11',revision,'Europe/Moscow','',planner);
@@ -176,14 +189,15 @@ test('outbound synthetic worker over HTTP',async t=>{
     assert.equal(poll.status,200);
     assert.ok(!poll.text.includes('маркер'));
     const grant={...JSON.parse(poll.text),reservation:randomUUID()};
-    if(mode==='before') revoked=true;
+    if(mode==='before') revoke();
     const response=await post('decide',{...grant,status:'ready'});
     const denied=mode==='before'||mode==='issued';
     assert.equal(response.status,denied?403:200);
     assert.equal(response.text.includes('маркер'),!denied);
-    if(mode==='result') revoked=true;
+    if(mode==='result') revoke();
     const value=JSON.stringify({decision:{action:'draft',classification:{title:'План',kind:'note',confidence:1}}});
     assert.equal((await post('result',{...grant,value})).status,revoked?403:202);
+    assert.ok(reused);
     assert.equal(await pending,mode==='before'?'refused':revoked?'unknown':'pending');
     c.close();c=open();
     const state=c.prepare('SELECT state FROM local_jobs WHERE target=?').pluck().get(revision);
@@ -193,5 +207,29 @@ test('outbound synthetic worker over HTTP',async t=>{
       assert.equal(await run(),'refused');
     }
     assert.equal((await post('poll',peer)).status,revoked?403:204);
+    if(revoked) assert.equal(pinLabPermit(c)(),undefined);
+    else {
+      assert.ok(changeLabPermit(admin,1,rotated));
+      assert.equal((await post('poll',peer)).status,403);
+      assert.ok(reused);
+    }
+    assert.equal(changeLabPermit(c,2,permit),false);
+    assert.throws(()=>admin.exec('DELETE FROM lab_permits'));
+    assert.throws(()=>admin.exec('UPDATE lab_permits SET epoch=1'));
+    if(!revoked){
+      c.close();c=open();
+      const fresh=pinLabPermit(c);
+      assert.equal(fresh()?.epoch,2);
+      assert.equal(fresh()?.fingerprint256,rotated.fingerprint256);
+      const next=Fastify({https:{...server,ca,requestCert:true,rejectUnauthorized:true}});
+      loopbackPlanner(next,peer,secret,1800,fresh);
+      const nextUrl=await next.listen({host:'127.0.0.1',port:0});
+      sub.after(()=>next.close());
+      assert.equal((await post('poll',peer,client,undefined,nextUrl)).status,403);
+      assert.equal((await post('poll',peer,foreign,undefined,nextUrl)).status,204);
+      c.close();
+      assert.equal((await post('poll',peer,foreign,undefined,nextUrl)).status,403);
+      c=open();
+    }
   });
 });
