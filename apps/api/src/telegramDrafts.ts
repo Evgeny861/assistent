@@ -144,7 +144,7 @@ export function telegramDrafts(db: Database, privateOnly = false) {
       const draft = get(owner);
       if (draft?.state.localPreviewEpoch !== undefined) {
         const state = draft.state;
-        if (allowed || draft.revision !== revision || !isTelegramUserAllowed(owner) ||
+        if ((state.previewDelivery && state.previewDelivery.phase!=='active') || allowed || draft.revision !== revision || !isTelegramUserAllowed(owner) ||
             state.source !== 'local' || !draft.messageId || !state.expiresAt || state.expiresAt <= Date.now() ||
             state.localPreviewEpoch !== ownerEpoch(db, owner) ||
             (state.reminder && String(args[0]) !== owner)) return;
@@ -217,11 +217,13 @@ function buildPreview(db: Database, owner: string, revision: string, zone: strin
       originalText:text, turns:[{text,sentAt,decision:plan.decision}], source:'local',
       reminder:plan.reminder, targetVersions:plan.targetVersions, expiresAt, localPreviewEpoch:epoch+1,
     } satisfies ConversationState);
-    return {revision:next, state:JSON.parse(encoded) as ConversationState, apply(messageId: number) {
-      if (!db.inTransaction || !Number.isSafeInteger(messageId) || messageId <= 0 || !current()) return 0;
+    return {revision:next, state:JSON.parse(encoded) as ConversationState, apply(messageId: number|null, job?:string) {
+      if (!db.inTransaction || !current()) return 0;
+      if (job ? messageId!==null : !messageId || !Number.isSafeInteger(messageId) || messageId<=0) return 0;
+      const value=job ? JSON.stringify({...JSON.parse(encoded),previewDelivery:{job,phase:'pending'}}) : encoded;
       return db.prepare(`UPDATE telegram_drafts SET revision=?, message_id=?, state=?
         WHERE owner_id=? AND revision=? AND message_id IS NULL AND data_policy='local-only'`)
-        .run(next, messageId, encoded, owner, revision).changes;
+        .run(next, messageId, value, owner, revision).changes;
     }};
   }};
 }
@@ -232,7 +234,7 @@ export interface PlannerFixture {
   owner:string; device:string; boot:string; timeoutMs:number;
   admit(offer:Readonly<Offer>):Promise<{lease:string;status:'busy'|'unavailable'|'ready';reservation?:string}>;
   infer(key:Readonly<Issued>,prompt:string):Promise<{lease:string;reservation:string;raw:string}>;
-  reference(revision:string):{owner:string;revision:string;messageId:number}|undefined;
+  reference?(revision:string):{owner:string;revision:string;messageId:number}|undefined;
 }
 
 export async function runPlannerJob(db:Database, owner:string, revision:string, zone:string,
@@ -264,17 +266,64 @@ export async function runPlannerJob(db:Database, owner:string, revision:string, 
     if(!authorized() || answer.lease!==issued.lease || answer.reservation!==reservation) return 'unknown';
     const view=p.preview(answer.raw);
     if(!view) return 'unknown';
-    const ref=peer.reference(view.revision);
-    if(!ref || ref.owner!==owner || ref.revision!==view.revision) return 'unknown';
-    const message=ref.messageId;
-    if(!message || !authorized()) return 'unknown';
-    const digest=createHash('sha256').update(JSON.stringify([issued.job,reservation,view.revision,message,answer.raw])).digest('hex');
-    if(jobs.complete(issued,digest,()=>view.apply(message))!=='completed') return 'unknown';
+    const digest=createHash('sha256').update(JSON.stringify([issued.job,reservation,view.revision,answer.raw])).digest('hex');
+    if(jobs.complete(issued,digest,()=>view.apply(null,job.job))!=='completed') return 'unknown';
     issued=undefined;
-    return 'installed';
+    if(!peer.reference) return 'pending';
+    // Compatibility with A4b's trusted synchronous private-chat reference fixture.
+    return deliverPreview(db,owner,view.revision,async request=>{
+      if(!authorized()) return;
+      const ref=peer.reference!(request.revision);
+      if(!ref || !authorized()) return;
+      return {...ref,nonce:request.nonce,chatType:'private'};
+    });
   } catch {
     return issued ? 'unknown' : 'refused';
   } finally {
     if(issued) try { jobs.unknown(issued); } catch { /* issued remains a durable fence */ }
   }
+}
+
+type PreviewRequest={owner:string;revision:string;nonce:string;state:ConversationState};
+type PreviewAck=Omit<PreviewRequest,'state'> & {chatType:'private';messageId:number};
+
+// Trusted fixture must correlate one private send with its own response.
+// Never retry issued: a missing ACK cannot distinguish a crash from a lost reply.
+export async function deliverPreview(db:Database,owner:string,revision:string,
+  send:(request:PreviewRequest)=>Promise<PreviewAck|undefined>) {
+  if(db.inTransaction || !uuid(revision)) return 'refused';
+  const nonce=randomUUID();
+  function advance(ack?:PreviewAck) {
+    if(db.inTransaction) return;
+    return db.transaction(()=>{
+      if(!isTelegramUserAllowed(owner)) return;
+      const raw=db.prepare(`SELECT state FROM telegram_drafts WHERE owner_id=? AND revision=?
+        AND message_id IS NULL AND data_policy='local-only'`).pluck().get(owner,revision);
+      if(typeof raw!=='string') return;
+      const state=JSON.parse(raw) as ConversationState;
+      const delivery=state.previewDelivery;
+      const epoch=ownerEpoch(db,owner);
+      if(!delivery || delivery.phase!==(ack?'issued':'pending') || (ack && delivery.nonce!==nonce) ||
+        state.source!=='local' || !state.expiresAt || Date.now()>=state.expiresAt ||
+        state.localPreviewEpoch!==epoch || !Number.isSafeInteger(epoch+1) ||
+        !db.prepare(`SELECT 1 FROM local_jobs WHERE job=? AND owner=? AND task='planner'
+          AND state='completed' AND receipt IS NOT NULL AND cloudEligible=0 AND deadline=? AND scope=?`)
+          .get(delivery.job,owner,state.expiresAt,epoch-(ack?2:1))) return;
+      if(ack && (ack.owner!==owner || ack.chatType!=='private' || ack.revision!==revision ||
+        ack.nonce!==nonce || !Number.isSafeInteger(ack.messageId) || ack.messageId<=0)) return;
+      state.localPreviewEpoch=epoch+1;
+      state.previewDelivery={job:delivery.job,nonce,phase:ack?'active':'issued'};
+      const saved=db.prepare(`UPDATE telegram_drafts SET state=?,message_id=?
+        WHERE owner_id=? AND revision=? AND state=? AND message_id IS NULL`)
+        .run(JSON.stringify(state),ack?.messageId??null,owner,revision,raw);
+      if(saved.changes!==1 || ownerEpoch(db,owner)!==epoch+1) throw Error('Preview transition failed');
+      return state;
+    }).immediate();
+  }
+  try {
+    const state=advance();
+    if(!state) return 'refused';
+    const ack=await bounded(send({owner,revision,nonce,state}),10000);
+    return ack && advance(ack) ? 'installed' : 'unknown';
+  } catch { return 'unknown'; }
 }
