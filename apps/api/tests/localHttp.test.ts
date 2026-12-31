@@ -232,4 +232,60 @@ test('outbound synthetic worker over HTTP',async t=>{
       c=open();
     }
   });
+  const {pollOnce,initLabWorker}=await import('../src/labWorker.js');
+  for(const mode of ['ok','busy','mismatch','lost']) await t.test('outbound '+mode,async sub=>{
+    const path=join(dir,'outbound-'+mode);
+    await db.backup(path);
+    const c=new Database(path);
+    configurePolicy(c);
+    initLabPermits(c);
+    const peer={owner:'11',device:randomUUID(),boot:randomUUID(),task:'planner' as const};
+    assert.ok(changeLabPermit(c,0,{...peer,fingerprint256:new X509Certificate(client.cert).fingerprint256}));
+    const app=Fastify({https:{...server,ca,requestCert:true,rejectUnauthorized:true}});
+    let replay:string|undefined;
+    app.addHook('onSend',async(req,res,data)=>{
+      if(req.url.endsWith('/poll') && replay){
+        res.code(200);
+        return replay;
+      }
+      if(mode==='mismatch' && req.url.endsWith('/decide') && res.statusCode===200)
+        return JSON.stringify({...JSON.parse(String(data)),reservation:randomUUID()});
+      return data;
+    });
+    const secret=randomBytes(32).toString('hex');
+    const planner=loopbackPlanner(app,{owner:peer.owner,device:peer.device,boot:peer.boot},secret,1800,pinLabPermit(c));
+    const port=Number(new URL(await app.listen({host:'127.0.0.1',port:0})).port);
+    const journal=path+'.worker';
+    let worker=new Database(journal);
+    initLabWorker(worker);
+    sub.after(async()=>{await app.close();worker.close();c.close();});
+    const {revision}=telegramDrafts(c,true).begin('11','Запиши маркер');
+    const pending=runPlannerJob(c,'11',revision,'Europe/Moscow','',planner);
+    let calls=0,reserves=0,committed=false;
+    const once=()=>pollOnce(worker,{...peer,port,ca,...client,secret,
+      reserve(offer){
+        reserves++;
+        replay=JSON.stringify(offer);
+        return mode==='busy'?'busy':randomUUID();
+      },
+      infer(text){
+        calls++;
+        const observer=new Database(journal,{readonly:true});
+        committed=observer.prepare('SELECT started FROM lab_attempts').pluck().get()===1 && text.includes('маркер');
+        observer.close();
+        if(mode==='lost') throw Error('simulated crash before result');
+        return JSON.stringify({decision:{action:'draft',classification:{title:'План',kind:'note',confidence:1}}});
+      }
+    });
+    assert.equal(await once(),mode==='ok'?'submitted':mode==='busy'?'busy':'unknown');
+    assert.ok(replay && !replay.includes('маркер'));
+    assert.equal(await pending,mode==='ok'?'pending':mode==='busy'?'deferred':'unknown');
+    if(mode!=='busy'){
+      worker.close();worker=new Database(journal);
+      assert.equal(await once(),'refused');
+    }
+    assert.equal(reserves,1);
+    assert.equal(calls,mode==='ok'||mode==='lost'?1:0);
+    assert.equal(committed,calls===1);
+  });
 });

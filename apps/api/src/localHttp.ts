@@ -146,3 +146,4 @@ function loopback<S extends Http|Https>(app:FastifyInstance<S>, worker:z.infer<t
     }
   };
 }
+export {key as labOffer,result as labResult};
