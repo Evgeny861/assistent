@@ -719,6 +719,20 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   assert.equal((entries().at(-1) as { classification_source: string }).classification_source, 'local');
   assert.doesNotMatch(JSON.stringify(calls), /private-sentinel/);
 
+  const {telegramDrafts,prepareLocalPreview} = await import('../src/telegramDrafts.js');
+  const fresh = telegramDrafts(db,true).begin('111','Сохрани сразу: билеты');
+  const preview = prepareLocalPreview(db,'111',fresh.revision,'Europe/Moscow')!.preview(
+    JSON.stringify({decision:{action:'draft',classification:{title:'Билеты',kind:'note',confidence:1}}}))!;
+  assert.ok(preview.install(9901));
+  const callback = `draft:${preview.revision}:s`;
+  queue.push(press(143,333,9901,callback),press(144,111,9902,callback));
+  await waitFor(() => calls.some(call => call.callback_query_id === '144'), 'wrong preview rejected');
+  assert.equal(entries().length,count+1);
+  queue.push(press(145,111,9901,callback),press(146,111,9901,callback));
+  await waitFor(() => calls.some(call => call.callback_query_id === '146'), 'strict proposal confirmed once');
+  assert.equal(entries().length,count+2);
+  assert.equal(proposals,1);
+
 });
 
 

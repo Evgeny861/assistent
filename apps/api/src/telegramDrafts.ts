@@ -1,9 +1,12 @@
+import { isTelegramUserAllowed } from './auth.js';
+import { localPlanner } from './localPlanner.js';
+import { searchMemory } from './memory.js';
 import { deriving } from './dataPolicy.js';
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import { findCategory, ensureCategory } from './categories.js';
 import { addEntry } from './db.js';
-import { executePlan, logAgentAction } from './agent.js';
+import { AGENT_CONFIRM_TTL_MS, executePlan, logAgentAction } from './agent.js';
 import type { ConversationState } from './conversation.js';
 
 type DraftRow = { revision: string; message_id: number | null; state: string };
@@ -20,8 +23,10 @@ export function telegramDrafts(db: Database, privateOnly = false) {
     ON CONFLICT(owner_id) DO UPDATE SET revision = excluded.revision, message_id = NULL, state = excluded.state,
       data_policy = CASE WHEN telegram_drafts.data_policy='local-only' THEN 'local-only' ELSE excluded.data_policy END
   `);
-  const update = db.prepare('UPDATE telegram_drafts SET state = ? WHERE owner_id = ? AND revision = ?');
-  const attach = db.prepare('UPDATE telegram_drafts SET message_id = ? WHERE owner_id = ? AND revision = ?');
+  const update = db.prepare(`UPDATE telegram_drafts SET state = ? WHERE owner_id = ? AND revision = ?
+    AND json_type(state,'$.localPreviewEpoch') IS NULL`);
+  const attach = db.prepare(`UPDATE telegram_drafts SET message_id = ? WHERE owner_id = ? AND revision = ?
+    AND json_type(state,'$.localPreviewEpoch') IS NULL`);
   const remove = db.prepare('DELETE FROM telegram_drafts WHERE owner_id = ? AND revision = ?');
   const claimUpdate = db.prepare('INSERT OR IGNORE INTO tg_updates (update_id, processed_at) VALUES (?, ?)');
 
@@ -134,6 +139,14 @@ export function telegramDrafts(db: Database, privateOnly = false) {
   function guarded<A extends unknown[], T>(write: (owner: string, revision: string, ...args: A) => T) {
     return db.transaction((owner: string, revision: string, ...args: A) => {
       const allowed = db.prepare("SELECT 1 FROM telegram_drafts WHERE owner_id=? AND revision=? AND data_policy='cloud-eligible'").get(owner,revision);
+      const draft = get(owner);
+      if (draft?.state.localPreviewEpoch !== undefined) {
+        const state = draft.state;
+        if (allowed || draft.revision !== revision || !isTelegramUserAllowed(owner) ||
+            state.source !== 'local' || !draft.messageId || !state.expiresAt || state.expiresAt <= Date.now() ||
+            state.localPreviewEpoch !== ownerEpoch(db, owner) ||
+            (state.reminder && String(args[0]) !== owner)) return;
+      }
       return deriving(db,owner,!allowed,() => write(owner,revision,...args));
     });
   }
@@ -148,4 +161,53 @@ export function telegramDrafts(db: Database, privateOnly = false) {
     attach: (owner: string, revision: string, messageId: number) => attach.run(messageId, owner, revision).changes === 1,
     remove: (owner: string, revision: string) => remove.run(owner, revision),
   };
+}
+
+function ownerEpoch(db: Database, owner: string) {
+  return db.prepare('SELECT epoch FROM ai_scope WHERE owner_id=?').pluck().get(owner) as number;
+}
+
+// Synthetic adapter only. The caller authenticates the private chat and owns
+// the draft revision, clock, timezone and preview message ID.
+export function prepareLocalPreview(db: Database, owner: string, revision: string, zone: string, query = '') {
+  if (db.inTransaction || !isTelegramUserAllowed(owner) || !/^[1-9]\d{0,15}$/.test(owner)) return;
+  const read = () => db.prepare(`SELECT state FROM telegram_drafts WHERE owner_id=? AND revision=?
+    AND message_id IS NULL AND data_policy='local-only'`).pluck().get(owner, revision);
+  const epoch = ownerEpoch(db, owner);
+  const raw = read();
+  if (typeof raw !== 'string' || !Number.isSafeInteger(epoch + 1)) return;
+  const state: ConversationState = JSON.parse(raw);
+  const text = state.originalText;
+  const sentAt = state.turns[0]?.sentAt;
+  if (!sentAt || sentAt > Date.now() || text.length > 1600 || query.length > 180 || !text.includes(query) ||
+      raw !== JSON.stringify({originalText:text, turns:[{text,sentAt}]})) return;
+  const expiresAt = sentAt + AGENT_CONFIRM_TTL_MS;
+  const current = () => isTelegramUserAllowed(owner) && Date.now() < expiresAt &&
+    read() === raw && ownerEpoch(db, owner) === epoch;
+  if (!current()) return;
+  const memory = query ? searchMemory(db, owner, query, 'local') : undefined;
+  if (query && !memory?.current()) return;
+  const planner = localPlanner(db, owner, {text, sentAt, timeZone:zone, prior:[],
+    ids:memory?.hits.map(hit => hit.id) ?? []});
+  if (!planner || !current()) return;
+
+  return {prompt:planner.prompt, preview(response: string) {
+    const plan = planner.parse(response);
+    if (!plan?.requiresPreview || !current()) return;
+    const next = randomUUID();
+    // The single CAS update below advances the owner epoch once.
+    const encoded = JSON.stringify({
+      originalText:text, turns:[{text,sentAt,decision:plan.decision}], source:'local',
+      reminder:plan.reminder, targetVersions:plan.targetVersions, expiresAt, localPreviewEpoch:epoch+1,
+    } satisfies ConversationState);
+    return {revision:next, state:JSON.parse(encoded) as ConversationState, install(messageId: number) {
+      if (db.inTransaction || !Number.isSafeInteger(messageId) || messageId <= 0) return false;
+      return db.transaction(() => {
+        if (!current()) return false;
+        return db.prepare(`UPDATE telegram_drafts SET revision=?, message_id=?, state=?
+          WHERE owner_id=? AND revision=? AND message_id IS NULL AND data_policy='local-only'`)
+          .run(next, messageId, encoded, owner, revision).changes === 1;
+      }).immediate();
+    }};
+  }};
 }
