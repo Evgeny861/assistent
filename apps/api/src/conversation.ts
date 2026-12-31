@@ -51,6 +51,7 @@ export type ConversationState = {
   targetVersion?: string;
   targetVersions?: Record<string, string>;
   expiresAt?: number;
+  localPreviewEpoch?: number;
   replyContext?: string;
   replyTelegramMessageId?: number;
   contextOnly?: boolean;
