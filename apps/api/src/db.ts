@@ -1,3 +1,4 @@
+import { migrateMemory } from './memory.js';
 import { localJobSchema } from './localJobs.js';
 import { configurePolicy, migratePolicy } from './dataPolicy.js';
 import Database from 'better-sqlite3';
@@ -222,6 +223,7 @@ const migrations: Migration[] = [
     INSERT INTO classifier_worker_mode SELECT 1,'test-local'
       WHERE EXISTS (SELECT 1 FROM local_jobs WHERE task='classifier');
   `) },
+  { version: 15, up: () => migrateMemory(db) },
 ];
 function migrate() {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');

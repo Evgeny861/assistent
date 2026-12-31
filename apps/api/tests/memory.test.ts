@@ -1,0 +1,133 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import Database from 'better-sqlite3';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { migrateMemory, searchMemory } from '../src/memory.js';
+import { configurePolicy } from '../src/dataPolicy.js';
+import { ensureCategory,renameCategory,deleteCategory } from '../src/categories.js';
+import { agentCandidates } from '../src/agent.js';
+
+test('memory across migrations, categories, owners, policies and reopen', async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'memory-'));
+  const file=join(dir,'test.db');
+  Object.assign(process.env,{DB_PATH:file,AI_CLOUD_OWNER_ID:'11',AI_PROVIDER_POLICY:'auto'});
+  const {db,addEntry,closeDb}=await import('../src/db.js');
+  t.after(()=>{closeDb();rmSync(dir,{recursive:true,force:true});});
+  const read=(query:string,mode:'local'|'cloud'='local')=>searchMemory(db,'11',query,mode)!;
+  assert.equal(db.prepare('SELECT max(version) FROM schema_migrations').pluck().get(),15);
+  const old=addEntry('11','Памятка '+'пример '.repeat(80)+'Смета ремонта');
+  db.prepare("UPDATE entries SET updated_at='2020',created_at='2020',status='archived' WHERE id=?").run(old.id);
+  for(let i=0;i<55;i++) addEntry('11','Список '+i);
+  assert.ok(!agentCandidates(db,'11').some(x=>x.id===old.id));
+  const original=read('СМЕТА, ремонта!');
+  assert.equal(original.engine,'fts5');
+  assert.deepEqual(original.hits.map(x=>x.id),[old.id]);
+  assert.match(original.hits[0].snippet,/Смета/);
+  assert.ok(original.hits[0].snippet.length<=200);
+  assert.equal(original.hits[0].revision,'2020');
+  assert.equal(original.current(),true);
+  const many=read('список');
+  assert.equal(new Set(many.hits.map(x=>x.id)).size,8);
+  addEntry('22','Список смета ремонта чужая');
+  assert.equal(original.current(),true);
+  assert.deepEqual(read('список').hits,many.hits);
+  assert.deepEqual(read('чужая').hits,[]);
+  assert.equal(searchMemory(db,'22','чужая','cloud')!.hits.length,0);
+  for(const q of ['','***','а'.repeat(181),'a b c d e f g h i']) assert.equal(read(q),undefined);
+  for(const q of ['смета OR чужая','" OR 1=1 --','title:смета','NEAR(смета)']) assert.deepEqual(read(q).hits,[]);
+  const cat=ensureCategory(db,'11','Работа');
+  db.prepare("UPDATE entries SET category_id=?,title='Проводка',updated_at='2021' WHERE id=?").run(cat.id,old.id);
+  assert.equal(original.current(),false);
+  const hit=read('работа проводка смета','cloud');
+  assert.equal(hit.hits[0].category,'Работа');
+  assert.equal(hit.hits[0].policy,'cloud-eligible');
+  assert.equal(renameCategory(db,'11',cat.id,'Квартира'),'ok');
+  assert.equal(hit.current(),false);
+  assert.equal(read('работа').hits.length,0);
+  assert.equal(read('квартира').hits.length,1);
+  db.prepare("UPDATE categories SET data_policy='local-only' WHERE id=?").run(cat.id);
+  assert.equal(read('смета','cloud').hits.length,0);
+  assert.equal(read('квартира').hits[0].policy,'local-only');
+  assert.ok(deleteCategory(db,'11',cat.id));
+  assert.equal(read('квартира').hits.length,0);
+  const restricted=addEntry('11','Закрыто смета',db,undefined,true);
+  assert.equal(read('закрыто').hits[0].policy,'local-only');
+  assert.equal(read('закрыто','cloud').hits.length,0);
+  const eligible=addEntry('11','Доступно всем');
+  const allowed=read('доступно','cloud');
+  assert.equal(allowed.hits[0].id,eligible.id);
+  process.env.AI_PROVIDER_POLICY='local-only';
+  assert.equal(allowed.current(),false);
+  assert.equal(read('доступно','cloud').hits.length,0);
+  process.env.AI_PROVIDER_POLICY='auto';
+  db.exec('VACUUM');
+  const peer=new Database(file);
+  configurePolicy(peer);
+  try {
+    assert.deepEqual(searchMemory(peer,'11','закрыто','local')!.hits,read('закрыто').hits);
+    const pinned=read('закрыто');
+    peer.prepare('DELETE FROM entries WHERE id=?').run(restricted.id);
+    assert.equal(pinned.current(),false);
+    assert.equal(read('закрыто').hits.length,0);
+    assert.equal(read('смета').hits[0].id,old.id);
+  } finally {peer.close();}
+
+  // Roll back only derived objects on a disposable copy of the migrated DB.
+  const copy=join(dir,'previous.db');
+  await db.backup(copy);
+  const prev=new Database(copy);
+  configurePolicy(prev);
+  try {
+    prev.exec(`DROP TRIGGER memory_add; DROP TRIGGER memory_remove; DROP TRIGGER memory_edit;
+      DROP TRIGGER memory_rename; DROP VIEW memory_source; DROP TABLE memory_fts; DROP TABLE memory_keys;
+      DELETE FROM schema_migrations WHERE version=15;`);
+    const privateId=addEntry('11','Личное письмо',prev,undefined,true).id;
+    const search=(mode:'local'|'cloud')=>searchMemory(prev,'11','письмо',mode)!;
+    assert.equal(search('local').engine,'scan');
+    assert.equal(search('local').hits[0].id,privateId);
+    assert.deepEqual(search('cloud').hits,[]);
+    const before=search('local').hits;
+    const examples=['йога','и\u0306ога','Кафе\u0301','кафе','ab\u0301cd','ab\u200Dcd','\u{1E900}','Ёлка'];
+    const ids=examples.map(v=>addEntry('11',v,prev).id);
+    const hidden=addEntry('11','и\u0306ога',prev,undefined,true);
+    addEntry('22','и\u0306ога',prev);
+    const queries=['йога','и\u0306ога','кафе','ab','cd','\u{1E922}','е\u0308лка'];
+    const results=(conn:Database.Database)=>queries.map(q=>searchMemory(conn,'11',q,'local')!.hits);
+    const baseline=results(prev);
+    prev.transaction(()=>migrateMemory(prev))();
+    assert.equal(searchMemory(prev,'11','йога','local')!.engine,'fts5');
+    assert.equal(searchMemory(prev,'11','\u{1E922}','local')!.engine,'scan');
+    assert.deepEqual(results(prev),baseline);
+    const same=(q:string,expected:string[])=>{
+      const hits=searchMemory(prev,'11',q,'cloud')!.hits;
+      assert.deepEqual(hits.map(h=>h.id).sort(),expected.slice().sort());
+    };
+    same('ЙОГА',ids.slice(0,2));
+    same('и\u0306ога',ids.slice(0,2));
+    same('кафе',ids.slice(2,4));
+    same('ab',ids.slice(4,6));
+    same('cd',ids.slice(4,6));
+    same('\u{1E922}',[ids[6]]);
+    same('е\u0308лка',[ids[7]]);
+    assert.ok(baseline[0].some(h=>h.id===hidden.id));
+    const extra=addEntry('11','ab\u200Dcd',prev);
+    same('cd',[ids[4],ids[5],extra.id]);
+    prev.prepare('UPDATE entries SET title=?,original_text=? WHERE id=?').run('и\u0306ога','и\u0306ога',extra.id);
+    same('йога',[ids[0],ids[1],extra.id]);
+    same('cd',ids.slice(4,6));
+    prev.prepare('DELETE FROM entries WHERE id=?').run(extra.id);
+    const reopened=new Database(copy);
+    try {
+      configurePolicy(reopened);
+      assert.deepEqual(results(reopened),baseline);
+    } finally {reopened.close();}
+
+    prev.pragma('query_only=ON');
+    assert.equal(search('local').engine,'fts5');
+    assert.deepEqual(search('local').hits,before);
+    assert.deepEqual(search('cloud').hits,[]);
+    assert.equal(searchMemory(prev,'11','смета','local')!.hits[0].id,old.id);
+  } finally {prev.close();}
+});
