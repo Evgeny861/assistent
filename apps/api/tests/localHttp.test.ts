@@ -116,4 +116,82 @@ test('outbound synthetic worker over HTTP',async t=>{
     assert.equal((await post('decide',ready)).status,409);
     assert.equal((await post('result',{...grant,value})).status,409);
   });
+  const {execFileSync}=await import('node:child_process');
+  const {readFileSync,writeFileSync}=await import('node:fs');
+  const {X509Certificate}=await import('node:crypto');
+  const {request}=await import('node:https');
+  const ssl=(...args:string[])=>execFileSync('openssl',args,{cwd:dir,stdio:'ignore'});
+  const read=(name:string)=>readFileSync(join(dir,name));
+  function credentials(name:string,self=false){
+    ssl('req','-new','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes',
+      '-keyout',name+'.key','-subj','/CN='+name,'-out',name+'.req',
+      ...(self?['-x509','-days','1','-addext','basicConstraints=critical,CA:TRUE']:[]));
+    if(!self){
+      writeFileSync(join(dir,'ext'),name==='server'?'extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1':'extendedKeyUsage=clientAuth');
+      ssl('x509','-req','-in',name+'.req','-CA','root.req','-CAkey','root.key','-CAcreateserial',
+        '-days','1','-extfile','ext','-out',name+'.crt');
+    }
+    return {key:read(name+'.key'),cert:read(name+(self?'.req':'.crt'))};
+  }
+  const ca=credentials('root',true).cert, server=credentials('server'), client=credentials('client');
+  const foreign=credentials('foreign'), unknown=credentials('unknown',true);
+  for(const mode of ['success','before','issued','result']) await t.test('mTLS '+mode,async sub=>{
+    const path=join(dir,'tls-'+mode);
+    await db.backup(path);
+    const open=()=>{const c=new Database(path);configurePolicy(c);return c;};
+    let c=open();
+    const peer={owner:'11',device:randomUUID(),boot:randomUUID()};
+    const permit=Object.freeze({...peer,task:'planner' as const,fingerprint256:new X509Certificate(client.cert).fingerprint256});
+    let revoked=false;
+    const secret=randomBytes(32).toString('hex');
+    const app=Fastify({https:{...server,ca,requestCert:true,rejectUnauthorized:true}});
+    const planner=loopbackPlanner(app,peer,secret,1800,()=>revoked?undefined:permit);
+    const url=await app.listen({host:'127.0.0.1',port:0});
+    sub.after(async()=>{await app.close();c.close();});
+    const post=(phase:string,data:unknown,creds=client,servername?:string)=>new Promise<{status:number;text:string}>((resolve,reject)=>{
+      const req=request(url+'/lab/classifier/'+phase,{method:'POST',agent:false,...creds,ca,servername,
+        rejectUnauthorized:true,headers:{authorization:'Bearer '+secret,'content-type':'application/json',
+          'x-forwarded-client-cert':permit.fingerprint256}},res=>{
+        let text='';
+        res.setEncoding('utf8').on('data',chunk=>text+=chunk).on('end',()=>resolve({status:res.statusCode!,text}));
+      });
+      req.on('error',reject).end(JSON.stringify(data));
+    });
+    if(mode==='success'){
+      await assert.rejects(post('poll',peer,unknown));
+      await assert.rejects(post('poll',peer,client,'wrong.invalid'),{code:'ERR_TLS_CERT_ALTNAME_INVALID'});
+      assert.equal((await post('poll',peer,foreign)).status,403);
+      for(const change of [{owner:'22'},{device:randomUUID()},{boot:randomUUID()}])
+        assert.equal((await post('poll',{...peer,...change})).status,409);
+    }
+    const {revision}=telegramDrafts(c,true).begin('11','Запиши маркер');
+    const infer=planner.infer;
+    planner.infer=async(g,p)=>{
+      if(mode==='issued') revoked=true;
+      return infer(g,p);
+    };
+    const run=()=>runPlannerJob(c,'11',revision,'Europe/Moscow','',planner);
+    const pending=run();
+    const poll=await post('poll',peer);
+    assert.equal(poll.status,200);
+    assert.ok(!poll.text.includes('маркер'));
+    const grant={...JSON.parse(poll.text),reservation:randomUUID()};
+    if(mode==='before') revoked=true;
+    const response=await post('decide',{...grant,status:'ready'});
+    const denied=mode==='before'||mode==='issued';
+    assert.equal(response.status,denied?403:200);
+    assert.equal(response.text.includes('маркер'),!denied);
+    if(mode==='result') revoked=true;
+    const value=JSON.stringify({decision:{action:'draft',classification:{title:'План',kind:'note',confidence:1}}});
+    assert.equal((await post('result',{...grant,value})).status,revoked?403:202);
+    assert.equal(await pending,mode==='before'?'refused':revoked?'unknown':'pending');
+    c.close();c=open();
+    const state=c.prepare('SELECT state FROM local_jobs WHERE target=?').pluck().get(revision);
+    if(mode==='before') assert.equal(state,'offered');
+    else {
+      assert.equal(state,revoked?'unknown':'completed');
+      assert.equal(await run(),'refused');
+    }
+    assert.equal((await post('poll',peer)).status,revoked?403:204);
+  });
 });
