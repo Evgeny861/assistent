@@ -290,32 +290,34 @@ type PreviewAck=Omit<PreviewRequest,'state'> & {chatType:'private';messageId:num
 // Trusted fixture must correlate one private send with its own response.
 // Never retry issued: a missing ACK cannot distinguish a crash from a lost reply.
 export async function deliverPreview(db:Database,owner:string,revision:string,
-  send:(request:PreviewRequest)=>Promise<PreviewAck|undefined>) {
+  send:(request:PreviewRequest)=>Promise<PreviewAck|undefined>,
+  edit?:(ack:PreviewAck,state:ConversationState)=>Promise<boolean>) {
   if(db.inTransaction || !uuid(revision)) return 'refused';
   const nonce=randomUUID();
-  function advance(ack?:PreviewAck) {
+  function advance(ack?:PreviewAck, edited=false) {
+    const previous=edited ? ack!.messageId : null;
     if(db.inTransaction) return;
     return db.transaction(()=>{
       if(!isTelegramUserAllowed(owner)) return;
       const raw=db.prepare(`SELECT state FROM telegram_drafts WHERE owner_id=? AND revision=?
-        AND message_id IS NULL AND data_policy='local-only'`).pluck().get(owner,revision);
+        AND message_id IS ? AND data_policy='local-only'`).pluck().get(owner,revision,previous);
       if(typeof raw!=='string') return;
       const state=JSON.parse(raw) as ConversationState;
       const delivery=state.previewDelivery;
       const epoch=ownerEpoch(db,owner);
-      if(!delivery || delivery.phase!==(ack?'issued':'pending') || (ack && delivery.nonce!==nonce) ||
+      if(!delivery || delivery.phase!==(edited?'editing':ack?'issued':'pending') || (ack && delivery.nonce!==nonce) ||
         state.source!=='local' || !state.expiresAt || Date.now()>=state.expiresAt ||
         state.localPreviewEpoch!==epoch || !Number.isSafeInteger(epoch+1) ||
         !db.prepare(`SELECT 1 FROM local_jobs WHERE job=? AND owner=? AND task='planner'
           AND state='completed' AND receipt IS NOT NULL AND cloudEligible=0 AND deadline=? AND scope=?`)
-          .get(delivery.job,owner,state.expiresAt,epoch-(ack?2:1))) return;
+          .get(delivery.job,owner,state.expiresAt,epoch-(edited?3:ack?2:1))) return;
       if(ack && (ack.owner!==owner || ack.chatType!=='private' || ack.revision!==revision ||
         ack.nonce!==nonce || !Number.isSafeInteger(ack.messageId) || ack.messageId<=0)) return;
       state.localPreviewEpoch=epoch+1;
-      state.previewDelivery={job:delivery.job,nonce,phase:ack?'active':'issued'};
+      state.previewDelivery={job:delivery.job,nonce,phase:!ack?'issued':edit&&!edited?'editing':'active'};
       const saved=db.prepare(`UPDATE telegram_drafts SET state=?,message_id=?
-        WHERE owner_id=? AND revision=? AND state=? AND message_id IS NULL`)
-        .run(JSON.stringify(state),ack?.messageId??null,owner,revision,raw);
+        WHERE owner_id=? AND revision=? AND state=? AND message_id IS ?`)
+        .run(JSON.stringify(state),ack?.messageId??null,owner,revision,raw,previous);
       if(saved.changes!==1 || ownerEpoch(db,owner)!==epoch+1) throw Error('Preview transition failed');
       return state;
     }).immediate();
@@ -324,6 +326,11 @@ export async function deliverPreview(db:Database,owner:string,revision:string,
     const state=advance();
     if(!state) return 'refused';
     const ack=await bounded(send({owner,revision,nonce,state}),10000);
-    return ack && advance(ack) ? 'installed' : 'unknown';
+    if(!ack) return 'unknown';
+    const delivered=advance(ack);
+    if(!delivered) return 'unknown';
+    if(edit && (await bounded(edit(Object.freeze({...ack}),delivered),10000)!==true || !advance(ack,true)))
+      return 'unknown';
+    return 'installed';
   } catch { return 'unknown'; }
 }

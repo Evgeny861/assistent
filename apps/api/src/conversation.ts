@@ -52,7 +52,7 @@ export type ConversationState = {
   targetVersions?: Record<string, string>;
   expiresAt?: number;
   localPreviewEpoch?: number;
-  previewDelivery?: { job:string; phase:'pending'|'issued'|'active'; nonce?:string };
+  previewDelivery?: { job:string; phase:'pending'|'issued'|'editing'|'active'; nonce?:string };
   replyContext?: string;
   replyTelegramMessageId?: number;
   contextOnly?: boolean;
