@@ -17,7 +17,7 @@ export const importantDateSchema = `
     owner_id TEXT NOT NULL, event_id TEXT NOT NULL, schedule INTEGER NOT NULL,
     year INTEGER NOT NULL CHECK(year BETWEEN 1000 AND 9999),
     status TEXT NOT NULL CHECK(status IN ('done','deferred')),
-    until_ms INTEGER,
+    until_ms INTEGER, revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
     CHECK((status='done' AND until_ms IS NULL) OR
           (status='deferred' AND until_ms IS NOT NULL AND until_ms>0)),
     PRIMARY KEY(owner_id,event_id,schedule,year),
@@ -57,26 +57,31 @@ export function importantDates(db: Database, owner: string) {
 
   function occurrence(id: string, year: number) {
     z.number().int().min(1000).max(9999).parse(year);
-    const event = get(id);
-    if (!event) return;
+    // Read the event and its current schedule's preparation in a single snapshot.
+    const row = db.prepare(`SELECT e.id,e.title,e.month,e.day,e.time_zone AS timeZone,
+      e.revision,e.schedule,p.status,p.until_ms AS untilMs,p.revision AS preparationRevision
+      FROM important_dates e LEFT JOIN date_preparations p
+      ON p.owner_id=e.owner_id AND p.event_id=e.id AND p.schedule=e.schedule AND p.year=?
+      WHERE e.owner_id=? AND e.id=?`).get(year,owner,id) as (Event & {
+        status:'deferred'|'done'|null; untilMs:number|null; preparationRevision:number|null
+      }) | undefined;
+    if (!row) return;
+    const {status,untilMs,preparationRevision,...event} = row;
     const date = localDate(year,event.month,event.day);
     if (!date) return; // February 29 only occurs in leap years.
-    const row = db.prepare(`SELECT status,until_ms AS untilMs FROM date_preparations
-      WHERE owner_id=? AND event_id=? AND schedule=? AND year=?`)
-      .get(owner,id,event.schedule,year) as {status:'deferred'|'done'; untilMs:number|null} | undefined;
-    return {event,date,status:row?.status ?? 'open' as const,untilMs:row?.untilMs ?? null};
+    return {event,date,status:status ?? 'open' as const,untilMs,preparationRevision:preparationRevision ?? 0};
   }
 
-  const prepare = db.transaction((id:string, revision:number, year:number, change:Preparation) => {
+  const prepare = db.transaction((id:string, revision:number, year:number, expectedPreparationRevision:number, change:Preparation) => {
     const current = occurrence(id,year);
-    if (!current || current.event.revision !== revision || current.status === 'done') return false;
+    if (!current || current.event.revision !== revision || current.preparationRevision !== expectedPreparationRevision || current.status === 'done') return false;
     const state = preparation.parse(change);
     const until = state.status === 'deferred' ? state.untilMs : null;
     if (until !== null && (until <= Date.now() || reminderWallTime(until,current.event.timeZone).date > current.date))
       return false;
     db.prepare(`INSERT INTO date_preparations(owner_id,event_id,schedule,year,status,until_ms)
       VALUES (?,?,?,?,?,?) ON CONFLICT(owner_id,event_id,schedule,year)
-      DO UPDATE SET status=excluded.status,until_ms=excluded.until_ms`)
+      DO UPDATE SET status=excluded.status,until_ms=excluded.until_ms,revision=date_preparations.revision+1`)
       .run(owner,id,current.event.schedule,year,state.status,until);
     return true;
   });
