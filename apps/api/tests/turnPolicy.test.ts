@@ -71,6 +71,12 @@ test('v17 logs stay local, explicit new turns only, owner, bounds, revoke and re
   assert.ok(!live.append(old));
   assert.ok(live.append(next()));
   assert.equal(live.recent()!.untrusted.prior.length,1);
+  logConversation(again.db,'11','user','private boundary');
+  const afterPrivate=next();
+  assert.ok(live.append(afterPrivate));
+  assert.deepEqual(live.recent()!.untrusted.prior.map(x=>x.id),[afterPrivate.id]);
+  again.db.prepare("DELETE FROM agent_conversation_log WHERE owner_id=? AND message=?").run('11','private boundary');
+  assert.deepEqual(live.recent()!.untrusted.prior.map(x=>x.id),[afterPrivate.id]);
   assert.ok(prepareTopic(again.db,()=>({...grant,policy:'local-only'}))!.newTopic());
   assert.deepEqual(live.recent()!.untrusted.prior,[]);
   delete process.env.AI_CLOUD_OWNER_ID;

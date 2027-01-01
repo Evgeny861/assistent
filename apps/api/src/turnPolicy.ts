@@ -62,13 +62,14 @@ export function turnPolicy(db:Database, authorize:()=>Grant|undefined) {
         return generation+1;
       },true);
     },
-    // Only the contiguous eligible suffix. Never join summaries, quotes, drafts or FTS.
+    // Only the contiguous eligible suffix. Tombstones are boundaries too.
+    // Never join summaries, quotes, drafts or FTS.
     recent() {
       return run(false,(owner,generation)=>{
         const {boundary}=readTopic(db,owner);
-        const rows=db.prepare(`SELECT id,CASE WHEN cloud_generation=? AND direction='user'
+        const rows=db.prepare(`SELECT e.event AS id,CASE WHEN cloud_generation=? AND direction='user'
           AND context_message IS NULL AND length(CAST(message AS BLOB))<=1600 THEN message END AS text
-          FROM conversation_events e JOIN agent_conversation_log l ON e.event=l.id AND e.owner=l.owner_id
+          FROM conversation_events e LEFT JOIN agent_conversation_log l ON e.event=l.id AND e.owner=l.owner_id
           WHERE e.owner=? AND e.seq>? ORDER BY seq DESC LIMIT 4`).all(generation,owner,boundary) as
             {id:string;text:string|null}[];
         const prior:{id:string;text:string}[]=[];
