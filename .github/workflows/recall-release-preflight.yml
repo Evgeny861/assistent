@@ -1,0 +1,149 @@
+name: Recall release read-only preflight
+
+on:
+  push:
+    branches:
+      - diagnostics/recall-release-preflight-20270101
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recall-release-preflight
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/diagnostics/recall-release-preflight-20270101'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Pinned SSH release preflight
+        shell: bash
+        env:
+          AUDIT_SERVER: ${{ secrets.RECALL_SSH_HOST }}
+          AUDIT_LOGIN: ${{ secrets.RECALL_SSH_USER }}
+          AUDIT_KEY: ${{ secrets.RECALL_SSH_PRIVATE_KEY }}
+          # Public pin explicitly approved by owner after independent cross-network match.
+          # This is not a provider-console verified fingerprint.
+          AUDIT_FINGERPRINT: "SHA256:9cmofmnqC2j6D4MwsQ6aC76EUtL8xISqwZUH1ewMw5U"
+        run: |
+          set -euo pipefail
+          # Never trust a scan by itself. With no independently verified pin, do
+          # not even resolve/connect to the server or write an SSH private key.
+          if [[ ! "$AUDIT_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]; then
+            echo "Audit blocked: missing or invalid owner-approved Ed25519 host pin."
+            exit 1
+          fi
+          if [[ ! "$AUDIT_SERVER" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] ||
+             [[ ! "$AUDIT_LOGIN" =~ ^[A-Za-z_][A-Za-z0-9_-]{0,31}$ ]] ||
+             [[ -z "$AUDIT_KEY" ]]; then
+            echo "Audit blocked: invalid or missing SSH settings."
+            exit 1
+          fi
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          if ! timeout 15s ssh-keyscan -T 5 -t ed25519 "$AUDIT_SERVER" > "$work/scan" 2>/dev/null; then
+            echo "Audit blocked: could not retrieve a server host key."
+            exit 1
+          fi
+          # Discard scanned host labels, keep only Ed25519 public keys; use a
+          # fixed HostKeyAlias so no server address is emitted by the parser.
+          awk '$2=="ssh-ed25519" && NF>=3 {print "recall-pinned-audit", $2, $3}' "$work/scan" | sort -u > "$work/known"
+          if [[ "$(wc -l < "$work/known")" -ne 1 ]]; then
+            echo "Audit blocked: absent or ambiguous Ed25519 host key."
+            exit 1
+          fi
+          if ! actual="$(ssh-keygen -E sha256 -lf "$work/known" 2>/dev/null | awk '{print $2}')"; then
+            echo "Audit blocked: invalid Ed25519 host key."
+            exit 1
+          fi
+          if [[ "$actual" != "$AUDIT_FINGERPRINT" ]]; then
+            echo "Audit blocked: server host fingerprint does not match the independent pin."
+            exit 1
+          fi
+
+          printf '%s\n' "$AUDIT_KEY" > "$work/identity"
+          unset AUDIT_KEY
+          # No passwords, interactive authentication, forwarding, user SSH
+          # configuration, deployment steps, checkout, or arbitrary remote command.
+          if ! timeout 100s ssh -F /dev/null -T \
+            -o BatchMode=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+            -o PreferredAuthentications=publickey -o IdentitiesOnly=yes -o IdentityAgent=none \
+            -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o HostKeyAlias=recall-pinned-audit -o UserKnownHostsFile="$work/known" \
+            -o GlobalKnownHostsFile=/dev/null -o CheckHostIP=no -o UpdateHostKeys=no \
+            -o ClearAllForwardings=yes -o ForwardAgent=no -o ControlMaster=no \
+            -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
+            -o LogLevel=ERROR -i "$work/identity" -l "$AUDIT_LOGIN" "$AUDIT_SERVER" 'sh -s' \
+            > "$work/result" 2>/dev/null <<'REMOTE'
+          set -eu
+          set -f
+          c=recall-ideaflow-1
+          docker inspect --type container --format '{{.State.Running}}' "$c" | grep -qx true
+          printf 'running=true\n'
+          health=$(docker inspect --type container --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c")
+          printf 'health=%s\n' "$health"
+          printf 'disk_available_mib=%s\n' "$(df -Pm /var/lib/docker | awk 'NR==2{print $4}')"
+          printf 'repo_sha=%s\n' "$(git -C /opt/recall rev-parse HEAD)"
+          if [ -z "$(git -C /opt/recall status --porcelain)" ]; then printf 'checkout_clean=true\n'; else printf 'checkout_clean=false\n'; fi
+          python3 -c '
+          import pathlib,re
+          f=pathlib.Path("/opt/recall/.env")
+          if not f.is_file(): raise SystemExit(2)
+          keyset={"AI_CLOUD_OWNER_ID","AI_PROVIDER_POLICY","TELEGRAM_ALLOWED_USER_IDS"}
+          vals={}
+          for line in f.read_text().splitlines():
+              k,sep,v=line.strip().partition("=")
+              if sep and k in keyset:
+                  if k in vals: raise SystemExit(3)
+                  vals[k]=v.strip().strip(chr(34)).strip(chr(39))
+          owner=vals.get("AI_CLOUD_OWNER_ID","")
+          ids=[x.strip() for x in vals.get("TELEGRAM_ALLOWED_USER_IDS","").split(",") if x.strip()]
+          valid=all(re.fullmatch("[1-9][0-9]*",x) for x in ids)
+          print("dotenv_owner_set="+str(bool(owner)).lower())
+          print("dotenv_owner_matches="+str(valid and owner in ids).lower())
+          print("dotenv_auto="+str(vals.get("AI_PROVIDER_POLICY","auto")=="auto").lower())
+          '
+          docker exec "$c" node -e '
+          const e=process.env, ids=(e.TELEGRAM_ALLOWED_USER_IDS||"").split(",").map(x=>x.trim()).filter(Boolean);
+          const valid=ids.every(x=>/^[1-9][0-9]*$/.test(x));
+          const owner=e.AI_CLOUD_OWNER_ID||"";
+          console.log("allowlist_valid="+(valid&&ids.length>0));
+          console.log("allowlist_single="+(valid&&ids.length===1));
+          console.log("owner_matches_allowlist="+(valid&&!!owner&&ids.includes(owner)));
+          console.log("owner_configured="+!!owner);
+          console.log("provider_auto="+(e.AI_PROVIDER_POLICY===undefined||e.AI_PROVIDER_POLICY==="auto"));
+          console.log("existing_gemini_free_model="+(e.GEMINI_MODEL==="gemini-3.5-flash-lite"&&!!e.GEMINI_API_KEY));
+          console.log("dev_auth_disabled="+(e.NODE_ENV==="production"&&e.DEV_AUTH_BYPASS!=="true"));
+          const fs=require("node:fs");
+          const p=e.DB_PATH||"/data/ideaflow.db";
+          if (p!=="/data/ideaflow.db"||!fs.existsSync(p)) process.exit(3);
+          const Database=require("better-sqlite3");
+          const db=new Database(p,{readonly:true,fileMustExist:true});
+          const v=db.prepare("select version from schema_migrations order by version").all().map(r=>r.version);
+          console.log("schema="+v.join(","));
+          console.log("integrity="+(db.pragma("quick_check",{simple:true})==="ok"));
+          console.log("foreign_keys_clean="+(db.pragma("foreign_key_check").length===0));
+          console.log("db_size_mib="+Math.ceil(fs.statSync(p).size/1048576));
+          db.close();
+          '
+          REMOTE
+          then
+            echo "Preflight blocked: SSH or fixed Recall container inspection failed."
+            exit 1
+          fi
+          python3 - "$work/result" <<'PY'
+          import pathlib, re, sys
+          f=pathlib.Path(sys.argv[1])
+          if f.stat().st_size>2048: sys.exit("Invalid output")
+          allowed={"running":r"true","health":r"healthy|unhealthy|starting|none","disk_available_mib":r"[0-9]+","repo_sha":r"[0-9a-f]{40}","checkout_clean":r"true|false","allowlist_valid":r"true|false","allowlist_single":r"true|false","owner_matches_allowlist":r"true|false","owner_configured":r"true|false","provider_auto":r"true|false","existing_gemini_free_model":r"true|false","dev_auth_disabled":r"true|false","schema":r"[0-9]+(?:,[0-9]+)*","integrity":r"true|false","foreign_keys_clean":r"true|false","db_size_mib":r"[0-9]+","dotenv_owner_set":r"true|false","dotenv_owner_matches":r"true|false","dotenv_auto":r"true|false"}
+          pairs={}
+          for line in f.read_text().splitlines():
+              k, sep, v=line.partition("=")
+              if not sep or k in pairs or k not in allowed or not re.fullmatch(allowed[k],v): sys.exit("Invalid preflight output")
+              pairs[k]=v
+          if pairs.keys()!=allowed.keys(): sys.exit("Missing check")
+          for k,v in pairs.items(): print(k+"="+v)
+          PY
