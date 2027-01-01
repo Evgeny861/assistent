@@ -1,3 +1,4 @@
+import { turnPolicySchema } from './turnPolicy.js';
 import { topicSchema } from './conversationTopic.js';
 import { importantDateSchema } from './importantDates.js';
 import { migrateMemory } from './memory.js';
@@ -228,6 +229,7 @@ const migrations: Migration[] = [
   { version: 15, up: () => migrateMemory(db) },
   { version: 16, up: () => db.exec(importantDateSchema) },
   { version: 17, up: () => db.exec(topicSchema) },
+  { version: 18, up: () => db.exec(turnPolicySchema) },
 ];
 function migrate() {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
