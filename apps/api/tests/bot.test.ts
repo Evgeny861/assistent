@@ -651,6 +651,10 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   await waitFor(() => geyserSearches().length === 1, 'single search result is sent');
   const [oldSearch] = geyserSearches();
   assert.match(oldSearch.text!, /Без категории/u);
+  // The mock records sendMessage before the bot receives the HTTP ACK and
+  // persists its search reference. Wait for the durable binding, then assert.
+  await waitFor(() => Boolean(db.prepare('SELECT entry_id FROM telegram_search_results WHERE chat_id = ? AND message_id = ?')
+    .get(111, oldSearch.message_id)), 'search result binding is persisted after Telegram ACK');
   assert.deepEqual(db.prepare('SELECT entry_id FROM telegram_search_results WHERE chat_id = ? AND message_id = ?')
     .get(111, oldSearch.message_id), { entry_id: originalGeyser.id });
 
