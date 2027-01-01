@@ -1,0 +1,112 @@
+name: Recall read-only disk check
+
+on:
+  push:
+    branches:
+      - diagnostics/recall-disk-preflight-20270101
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recall-disk-preflight
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/diagnostics/recall-disk-preflight-20270101'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Pinned SSH disk check
+        shell: bash
+        env:
+          AUDIT_SERVER: ${{ secrets.RECALL_SSH_HOST }}
+          AUDIT_LOGIN: ${{ secrets.RECALL_SSH_USER }}
+          AUDIT_KEY: ${{ secrets.RECALL_SSH_PRIVATE_KEY }}
+          # Public pin explicitly approved by owner after independent cross-network match.
+          # This is not a provider-console verified fingerprint.
+          AUDIT_FINGERPRINT: "SHA256:9cmofmnqC2j6D4MwsQ6aC76EUtL8xISqwZUH1ewMw5U"
+        run: |
+          set -euo pipefail
+          # Never trust a scan by itself. With no independently verified pin, do
+          # not even resolve/connect to the server or write an SSH private key.
+          if [[ ! "$AUDIT_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]; then
+            echo "Audit blocked: missing or invalid owner-approved Ed25519 host pin."
+            exit 1
+          fi
+          if [[ ! "$AUDIT_SERVER" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$ ]] ||
+             [[ ! "$AUDIT_LOGIN" =~ ^[A-Za-z_][A-Za-z0-9_-]{0,31}$ ]] ||
+             [[ -z "$AUDIT_KEY" ]]; then
+            echo "Audit blocked: invalid or missing SSH settings."
+            exit 1
+          fi
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          if ! timeout 15s ssh-keyscan -T 5 -t ed25519 "$AUDIT_SERVER" > "$work/scan" 2>/dev/null; then
+            echo "Audit blocked: could not retrieve a server host key."
+            exit 1
+          fi
+          # Discard scanned host labels, keep only Ed25519 public keys; use a
+          # fixed HostKeyAlias so no server address is emitted by the parser.
+          awk '$2=="ssh-ed25519" && NF>=3 {print "recall-pinned-audit", $2, $3}' "$work/scan" | sort -u > "$work/known"
+          if [[ "$(wc -l < "$work/known")" -ne 1 ]]; then
+            echo "Audit blocked: absent or ambiguous Ed25519 host key."
+            exit 1
+          fi
+          if ! actual="$(ssh-keygen -E sha256 -lf "$work/known" 2>/dev/null | awk '{print $2}')"; then
+            echo "Audit blocked: invalid Ed25519 host key."
+            exit 1
+          fi
+          if [[ "$actual" != "$AUDIT_FINGERPRINT" ]]; then
+            echo "Audit blocked: server host fingerprint does not match the independent pin."
+            exit 1
+          fi
+
+          printf '%s\n' "$AUDIT_KEY" > "$work/identity"
+          unset AUDIT_KEY
+          # No passwords, interactive authentication, forwarding, user SSH
+          # configuration, deployment steps, checkout, or arbitrary remote command.
+          if ! timeout 100s ssh -F /dev/null -T \
+            -o BatchMode=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+            -o PreferredAuthentications=publickey -o IdentitiesOnly=yes -o IdentityAgent=none \
+            -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+            -o HostKeyAlias=recall-pinned-audit -o UserKnownHostsFile="$work/known" \
+            -o GlobalKnownHostsFile=/dev/null -o CheckHostIP=no -o UpdateHostKeys=no \
+            -o ClearAllForwardings=yes -o ForwardAgent=no -o ControlMaster=no \
+            -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
+            -o LogLevel=ERROR -i "$work/identity" -l "$AUDIT_LOGIN" "$AUDIT_SERVER" 'sh -s' \
+            > "$work/result" 2>/dev/null <<'REMOTE'
+          set -eu
+          set -f
+          # Aggregate only. No pruning, no container stops, no file reads beyond metadata.
+          printf 'disk_available_mib=%s\n' "$(df -Pm /var/lib/docker | awk 'NR==2{print $4}')"
+          docker system df --format '{{json .}}' | python3 -c '
+          import json,sys,re
+          for line in sys.stdin:
+              x=json.loads(line)
+              typ=x.get("Type","")
+              if typ not in ("Images","Containers","Local Volumes","Build Cache"): raise SystemExit(2)
+              vals=[x.get(k,"") for k in ("TotalCount","Active","Size","Reclaimable")]
+              if any(not re.fullmatch(r"[0-9A-Za-z.()% ]+",v) for v in vals): raise SystemExit(3)
+              print("type="+typ+"; total="+vals[0]+"; active="+vals[1]+"; size="+vals[2]+"; reclaimable="+vals[3])
+          '
+          REMOTE
+          then
+            echo "Check blocked: SSH or read-only disk report failed."
+            exit 1
+          fi
+          python3 - "$work/result" <<'PY'
+          import pathlib, re, sys
+          f=pathlib.Path(sys.argv[1])
+          if f.stat().st_size>1024: sys.exit("Invalid output")
+          lines=f.read_text().splitlines()
+          if len(lines)!=5 or not re.fullmatch(r"disk_available_mib=[0-9]+",lines[0]): sys.exit("Invalid output")
+          types=set()
+          for ln in lines[1:]:
+              m=re.fullmatch(r"type=(Images|Containers|Local Volumes|Build Cache); total=[0-9]+; active=[0-9]+; size=[0-9A-Za-z.()% ]+; reclaimable=[0-9A-Za-z.()% ]+",ln)
+              if not m or m[1] in types: sys.exit("Invalid output")
+              types.add(m[1])
+          for ln in lines: print(ln)
+          PY
