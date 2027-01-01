@@ -1,3 +1,4 @@
+import { dialogSchema } from './cloudDialog.js';
 import { turnPolicySchema } from './turnPolicy.js';
 import { topicSchema } from './conversationTopic.js';
 import { importantDateSchema } from './importantDates.js';
@@ -230,6 +231,7 @@ const migrations: Migration[] = [
   { version: 16, up: () => db.exec(importantDateSchema) },
   { version: 17, up: () => db.exec(topicSchema) },
   { version: 18, up: () => db.exec(turnPolicySchema) },
+  { version: 19, up: () => db.exec(dialogSchema) },
 ];
 function migrate() {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');

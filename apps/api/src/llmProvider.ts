@@ -9,6 +9,7 @@ export type Routing = {
   policy?: 'local-only';
   local?: (task: Task, prompt: string, signal: AbortSignal) => Promise<unknown>;
   timeoutMs?: number;
+  singleAttempt?: boolean;
 };
 type Generation<T> =
   | { source: Exclude<Source, 'rules'>; value: T }
@@ -78,7 +79,7 @@ class GeminiProvider {
           }),
           signal: AbortSignal.timeout(10_000),
         });
-        if (!res.ok && (res.status === 429 || res.status >= 500) && attempt < 2) {
+        if (!route.singleAttempt && !res.ok && (res.status === 429 || res.status >= 500) && attempt < 2) {
           await new Promise((r) => setTimeout(r, 1000));
           continue;
         }
