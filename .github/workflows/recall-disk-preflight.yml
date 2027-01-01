@@ -83,7 +83,7 @@ jobs:
           python3 - <<'PY'
           import subprocess,json,re,datetime
           def run(*cmd): return subprocess.check_output(cmd,text=True)
-          ids=sorted(set(run("docker","image","ls","-a","-q","--no-trunc").splitlines()))
+          ids=sorted(set(run("docker","image","ls","-q","--no-trunc").splitlines()))
           containers=run("docker","ps","-a","-q").splitlines()
           used=set()
           if containers:
