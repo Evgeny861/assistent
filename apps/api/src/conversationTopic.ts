@@ -51,7 +51,11 @@ export function prepareTopic(db:Database, authorize:()=>LocalGrant|undefined) {
     const {owner,generation}=grant;
     if (typeof owner!=='string' || !/^[1-9]\d{0,18}$/.test(owner) || !isTelegramUserAllowed(owner) ||
         !Number.isSafeInteger(generation) || generation<0) return;
-    const {revision}=readTopic(db,owner);
+    const latest=()=>db.prepare('SELECT coalesce(max(seq),0) FROM conversation_events WHERE owner=?').pluck().get(owner) as number;
+    // Capture the proposed topic cutoff with its revision in one snapshot.
+    // A late reset must not hide another reply appended after the request.
+    const {revision,head}=db.transaction(()=>({revision:readTopic(db,owner).revision,head:latest()}))();
+    if (!Number.isSafeInteger(head) || head<0) return;
     const valid=()=>{
       const live=authorize();
       return db.open && isTelegramUserAllowed(owner) &&
@@ -83,8 +87,10 @@ export function prepareTopic(db:Database, authorize:()=>LocalGrant|undefined) {
             if (!source || JSON.stringify(source)!==expected) return false;
             through=source.untrusted.events.at(-1)!.seq;
           }
-          if (mode==='reset') through=boundary=db.prepare(
-            'SELECT coalesce(max(seq),0) FROM conversation_events WHERE owner=?').pluck().get(owner) as number;
+          if (mode==='reset') {
+            if (latest()!==head) return false;
+            through=boundary=head;
+          }
           db.prepare('INSERT OR IGNORE INTO conversation_topics(owner) VALUES(?)').run(owner);
           return db.prepare(`UPDATE conversation_topics SET revision=revision+1,boundary=?,through=?,generation=?,summary=?
             WHERE owner=? AND revision=?`).run(boundary,through,text ? generation : null,text ?? null,owner,revision).changes===1;

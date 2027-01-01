@@ -81,6 +81,9 @@ test('v16 copy, local summary CAS, revocation, permanent topic boundary and reop
   assert.equal(prior.read(),undefined);
   assert.equal(read().summary,undefined);
   const pending=handle().source()!;
+  const staleTopic=handle();
+  logConversation(peer,'11','assistant','concurrent final reply');
+  assert.equal(staleTopic.newTopic(),false);
   assert.equal(handle(peer).newTopic(),true);
   assert.equal(pending.save('прежняя тема'),false);
   assert.deepEqual(read().prior,[]);
