@@ -2,17 +2,17 @@ import type { Database } from 'better-sqlite3';
 import { isTelegramUserAllowed } from './auth.js';
 import { searchMemory } from './memory.js';
 
-type Grant = { owner: string; generation: number; policy: 'local-only' };
+import { readTopic, type LocalGrant as Grant } from './conversationTopic.js';
 type Turn = { direction: 'user'|'assistant'; text: string };
 type LogRow = { id:string; direction:string; message:string; created_at:string };
 
-function recent(db:Database, owner:string, request:string) {
+function recent(db:Database, owner:string, request:string, through:number) {
   // Bound transferred rows and avoid decoding oversized or NUL-containing legacy values.
-  const rows = db.prepare(`SELECT id,direction,message,created_at FROM agent_conversation_log
-    WHERE owner_id=? AND direction IN ('user','assistant')
+  const rows = db.prepare(`SELECT id,direction,message,created_at FROM agent_conversation_log l JOIN conversation_events e ON e.event=l.id AND e.owner=l.owner_id
+    WHERE e.owner=? AND e.seq>? AND direction IN ('user','assistant')
       AND length(CAST(id AS BLOB))=36 AND length(CAST(created_at AS BLOB))=24
       AND length(CAST(message AS BLOB)) BETWEEN 1 AND 16384 AND instr(message,char(0))=0
-    ORDER BY created_at DESC, rowid DESC LIMIT 16`).all(owner) as LogRow[];
+    ORDER BY e.seq DESC LIMIT 16`).all(owner,through) as LogRow[];
   const turns:Turn[]=[];
   for (const row of rows) {
     if (!/^[a-f0-9-]{36}$/i.test(row.id) || !Number.isFinite(Date.parse(row.created_at)) ||
@@ -46,11 +46,17 @@ export function prepareLocalContext(db:Database, authorize:()=>Grant|undefined,
     const epoch=()=>db.prepare('SELECT epoch FROM ai_scope WHERE owner_id=?').pluck().get(owner);
     const initial=epoch();
     if (initial!==undefined && !Number.isSafeInteger(initial)) return;
-    const history=()=>newTopic ? {rows:[],prior:[]} : recent(db,owner,request.trim());
-    const {rows,prior}=history();
+    const history=()=>{
+      const topic=readTopic(db,owner);
+      const summary=!newTopic && topic.generation===generation ? topic.summary : null;
+      const turns=newTopic ? {rows:[],prior:[]} : recent(db,owner,request.trim(),summary ? topic.through : topic.boundary);
+      return {...turns,revision:topic.revision,summary};
+    };
+    const snapshot=history();
+    const {prior,summary}=snapshot;
     const memory=query ? searchMemory(db,owner,query,'local') : undefined;
     if (query && !memory) return;
-    const data={policy:'local-only' as const, untrusted:{prior,notes:memory?.hits ?? []}};
+    const data={policy:'local-only' as const, untrusted:{prior,...(summary ? {summary} : {}),notes:memory?.hits ?? []}};
     const encoded=JSON.stringify(data);
     if (Buffer.byteLength(encoded)>16384) return;
 
@@ -61,7 +67,7 @@ export function prepareLocalContext(db:Database, authorize:()=>Grant|undefined,
         if (!db.open || db.inTransaction || live?.policy!=='local-only' || live.owner!==owner ||
             live.generation!==generation || !isTelegramUserAllowed(owner) || (memory && !memory.current())) return;
         return db.transaction(()=>{
-          if (epoch()!==initial || JSON.stringify(history().rows)!==JSON.stringify(rows)) return;
+          if (epoch()!==initial || JSON.stringify(history())!==JSON.stringify(snapshot)) return;
           return JSON.parse(encoded) as typeof data;
         })();
       } catch { return; }
