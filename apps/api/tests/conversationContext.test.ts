@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync,rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { logConversation } from '../src/agent.js';
 import { prepareLocalContext } from '../src/conversationContext.js';
 
@@ -14,8 +15,8 @@ test('local context: owner, stable order, history changes, topic boundary and re
   assert.equal(db.name,process.env.DB_PATH);
   t.after(()=>{closeDb();rmSync(dir,{recursive:true,force:true});});
   const grant={owner:'11',generation:1,policy:'local-only' as const};
-  let allowed=true;
-  const auth=()=>allowed ? grant : undefined;
+  let allowed=true, authThrows=false;
+  const auth=()=>{ if(authThrows) throw Error('unavailable'); return allowed ? grant : undefined; };
   const request='Что с ремонтом?';
   const build=(newTopic=false,query='ремонтом')=>prepareLocalContext(db,auth,{request,query,newTopic});
   assert.deepEqual(build()!.read()!.untrusted,{prior:[],notes:[]});
@@ -71,4 +72,19 @@ test('local context: owner, stable order, history changes, topic boundary and re
   addEntry('11','Новая запись');
   assert.equal(changed.read(),undefined);
   assert.deepEqual(drafts.get('11'),draft);
+  const stale=build()!;
+  authThrows=true;
+  assert.equal(stale.read(),undefined);
+  assert.equal(build(),undefined);
+  authThrows=false;
+  const isolated=new Database(':memory:');
+  try {
+    assert.equal(prepareLocalContext(isolated,auth,{request,query:'',newTopic:false}),undefined);
+  } finally { isolated.close(); }
+  assert.equal(prepareLocalContext(isolated,auth,{request,query:'',newTopic:false}),undefined);
+  // Deliberately break only the disposable test schema after all other assertions.
+  const beforeSchemaError=build()!;
+  db.exec('DROP TABLE agent_conversation_log');
+  assert.equal(beforeSchemaError.read(),undefined);
+  assert.equal(build(),undefined);
 });

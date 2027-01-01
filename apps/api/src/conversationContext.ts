@@ -33,34 +33,38 @@ function recent(db:Database, owner:string, request:string) {
 // Server-only: the caller must resolve a live authorization, never accept a grant from chat.
 export function prepareLocalContext(db:Database, authorize:()=>Grant|undefined,
   input:{request:string; query:string; newTopic:boolean}) {
-  const {request,query,newTopic}=input;
-  if (!db.open || db.inTransaction || typeof request!=='string' || request.length>1600 || !request.trim() ||
-      typeof query!=='string' || query.length>180 || !request.includes(query) || typeof newTopic!=='boolean') return;
-  const grant=authorize();
-  if (!grant || grant.policy!=='local-only') return;
-  const {owner,generation}=grant;
-  if (typeof owner!=='string' || !/^[1-9]\d{0,18}$/.test(owner) || !isTelegramUserAllowed(owner) ||
-      !Number.isSafeInteger(generation) || generation<0) return;
+  try {
+    const {request,query,newTopic}=input;
+    if (!db.open || db.inTransaction || typeof request!=='string' || request.length>1600 || !request.trim() ||
+        typeof query!=='string' || query.length>180 || !request.includes(query) || typeof newTopic!=='boolean') return;
+    const grant=authorize();
+    if (!grant || grant.policy!=='local-only') return;
+    const {owner,generation}=grant;
+    if (typeof owner!=='string' || !/^[1-9]\d{0,18}$/.test(owner) || !isTelegramUserAllowed(owner) ||
+        !Number.isSafeInteger(generation) || generation<0) return;
 
-  const epoch=()=>db.prepare('SELECT epoch FROM ai_scope WHERE owner_id=?').pluck().get(owner);
-  const initial=epoch();
-  if (initial!==undefined && !Number.isSafeInteger(initial)) return;
-  const history=()=>newTopic ? {rows:[],prior:[]} : recent(db,owner,request.trim());
-  const {rows,prior}=history();
-  const memory=query ? searchMemory(db,owner,query,'local') : undefined;
-  if (query && !memory) return;
-  const data={policy:'local-only' as const, untrusted:{prior,notes:memory?.hits ?? []}};
-  const encoded=JSON.stringify(data);
-  if (Buffer.byteLength(encoded)>16384) return;
+    const epoch=()=>db.prepare('SELECT epoch FROM ai_scope WHERE owner_id=?').pluck().get(owner);
+    const initial=epoch();
+    if (initial!==undefined && !Number.isSafeInteger(initial)) return;
+    const history=()=>newTopic ? {rows:[],prior:[]} : recent(db,owner,request.trim());
+    const {rows,prior}=history();
+    const memory=query ? searchMemory(db,owner,query,'local') : undefined;
+    if (query && !memory) return;
+    const data={policy:'local-only' as const, untrusted:{prior,notes:memory?.hits ?? []}};
+    const encoded=JSON.stringify(data);
+    if (Buffer.byteLength(encoded)>16384) return;
 
-  // Log writes do not advance ai_scope. Recheck the exact window as well as the policy epoch.
-  return { read() {
-    const live=authorize();
-    if (!db.open || db.inTransaction || live?.policy!=='local-only' || live.owner!==owner ||
-        live.generation!==generation || !isTelegramUserAllowed(owner) || (memory && !memory.current())) return;
-    return db.transaction(()=>{
-      if (epoch()!==initial || JSON.stringify(history().rows)!==JSON.stringify(rows)) return;
-      return JSON.parse(encoded) as typeof data;
-    })();
-  }};
+    // Log writes do not advance ai_scope. Recheck the exact window as well as the policy epoch.
+    return { read() {
+      try {
+        const live=authorize();
+        if (!db.open || db.inTransaction || live?.policy!=='local-only' || live.owner!==owner ||
+            live.generation!==generation || !isTelegramUserAllowed(owner) || (memory && !memory.current())) return;
+        return db.transaction(()=>{
+          if (epoch()!==initial || JSON.stringify(history().rows)!==JSON.stringify(rows)) return;
+          return JSON.parse(encoded) as typeof data;
+        })();
+      } catch { return; }
+    }};
+  } catch { return; }
 }
