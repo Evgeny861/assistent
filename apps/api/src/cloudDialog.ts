@@ -1,7 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import { cloudAllowed, type Routing } from './llmProvider.js';
+import { z } from 'zod';
 import { directTurn } from './turnPolicy.js';
+
+const dialogTurn=directTurn.extend({
+  message:z.string().min(1).max(4096).refine(s=>!!s.trim() && !/[\x00-\x09\x0b-\x1f\x7f-\x9f\uD800-\uDFFF]/u.test(s)),
+});
+
+export function dialogBytes(history:readonly {user:string;assistant:string}[], current:string) {
+  return Buffer.byteLength(JSON.stringify({history,current}),'utf8');
+}
+export const dialogLimit=16*1024;
 
 // Authorization is off unless the opt-in and C3a generation still agree.
 // An answer receipt includes the topic revision: even an edit/deletion outside
@@ -40,7 +50,7 @@ export function cloudDialog(db: Database, route: Routing = {}) {
     if (!Number.isSafeInteger(generation)) throw new Error('Invalid generation');
     db.prepare('INSERT OR REPLACE INTO dialog_settings VALUES (?,?,?)').run(owner,off?null:generation,Math.max(messageId,old?.last_message ?? 0));
     return off ? 'Согласие отозвано. История больше не используется в Gemini. Уже переданное это не удаляет.'
-      : 'Новая беседа. В Gemini отправляются новые сообщения и до двух последних обменов. /chat_off — отозвать согласие.';
+      : 'Новая беседа. В Gemini отправляются новые сообщения и до двух последних обменов. Не отправляй секреты и личные данные. /chat_off — отозвать согласие.';
   }
 
   function start(owner:string, messageId:number, message:string) {
@@ -49,8 +59,8 @@ export function cloudDialog(db: Database, route: Routing = {}) {
     const {generation}=setting;
     const id=randomUUID();
     if (!Number.isSafeInteger(messageId) || messageId<=setting.last_message || !available(owner) ||
-        !directTurn.safeParse({owner,generation,id,message,source:'direct-user',consent:'cloud-history'}).success)
-      return {action:'context-error',message:'Реплика не отправлена. Проверь доступ к Gemini и длину (до 400 символов в одну строку).'} as const;
+        !dialogTurn.safeParse({owner,generation,id,message,source:'direct-user',consent:'cloud-history'}).success)
+      return {action:'context-error',message:'Реплика не отправлена. Проверь доступ к Gemini и текст (до 4096 символов).'} as const;
     db.prepare('UPDATE dialog_settings SET last_message=? WHERE owner=?').run(messageId,owner);
     db.prepare(`INSERT INTO agent_conversation_log (id,owner_id,direction,message,created_at,cloud_generation)
       VALUES (?,?,'user',?,?,?)`).run(id,owner,message,new Date().toISOString(),generation);
@@ -64,7 +74,7 @@ export function cloudDialog(db: Database, route: Routing = {}) {
           {revision:number;boundary:number;epoch:number}|undefined;
       if (!meta || !Object.values(meta).every(Number.isSafeInteger)) return;
       const rows=db.prepare(`SELECT e.event, r.question,
-          CASE WHEN l.direction='user' AND l.cloud_generation=? AND length(CAST(l.message AS BLOB))<=1600
+          CASE WHEN l.direction='user' AND l.cloud_generation=? AND length(CAST(l.message AS BLOB))<=12288
             THEN l.message END AS user,
           CASE WHEN l.direction='assistant' AND r.event IS NOT NULL AND length(CAST(l.message AS BLOB))<=2400
             THEN l.message END AS assistant
@@ -79,6 +89,7 @@ export function cloudDialog(db: Database, route: Routing = {}) {
       for (let i=1;i+1<rows.length;i+=2) {
         const {assistant,question}=rows[i], {user,event}=rows[i+1];
         if (!assistant || !user || question!==event) break;
+        if (dialogBytes([{user,assistant},...history],message)>dialogLimit) break;
         history.unshift({user,assistant});
       }
       return {meta,rows,history};
@@ -103,5 +114,5 @@ export function cloudDialog(db: Database, route: Routing = {}) {
     const setting=settings(owner);
     return setting && messageId<=setting.last_message;
   }
-  return {change,start,stale};
+  return {change,start,stale,enabled:(owner:string)=>Boolean(settings(owner)?.generation)};
 }

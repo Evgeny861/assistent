@@ -62,13 +62,13 @@ export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL, routin
     ctx.reply('Уточняй мысль обычным текстом. Чтобы сохранить, нажми «✓ Сохранить» или ответь «да». «Пока не сохраняй» отменяет черновик. Готовые записи доступны в приложении. Для напоминания напиши «Напомни завтра в 19:30 купить билеты». Список — /reminders. Беседа с историей — /chat.', miniAppButton));
 
   const dialog=cloudDialog(db,routing);
-  const chatHelp='По команде /chat_on новые обычные сообщения и до двух последних пар вопрос–ответ передаются в Gemini. До 400 символов в одну строку. Старую историю не передаю. Для записи скажи «запиши …», для напоминания — «напомни …». /chat_new — начать заново. /chat_off — отозвать согласие на историю. Обычный режим обработки записей не изменится.';
-  bot.command(['chat','chat_on','chat_new','chat_off'],async ctx=>{
+  const chatHelp='По команде /chat_on новые обычные сообщения и до двух последних пар вопрос–ответ передаются в Gemini. До 4096 символов, можно в несколько строк. Не отправляй секреты и личные данные. Старую историю не передаю. Для записи скажи «запиши …», для напоминания — «напомни …». /chat_new — начать заново. /chat_off — отозвать согласие на историю. Обычный режим обработки записей не изменится.';
+  // grammY validates the command entity, including an optional @current_bot.
+  for (const command of ['chat','chat_on','chat_new','chat_off']) bot.command(command,async ctx=>{
     const m=ctx.message!;
     const owner=String(ctx.from!.id);
     if (owner!==process.env.AI_CLOUD_OWNER_ID || m.forward_origin || m.via_bot || m.reply_to_message || m.external_reply || m.quote) return;
-    const command=m.text.slice(1);
-    if (!['chat','chat_on','chat_new','chat_off'].includes(command)) return;
+    if (ctx.match && command!=='chat_off') return;
     const result=db.transaction(()=>{
       if (!drafts.claim(ctx.update.update_id)) return;
       if ((command==='chat_on'||command==='chat_new') && drafts.get(owner))
@@ -385,7 +385,7 @@ ${result.title}`;
     if (directId!==undefined && dialog.stale(owner,directId)) return { action:'ignore' } as const;
     const previous = drafts.get(owner);
     if (!previous && directId!==undefined && !forwarded && !directSave(text) && reminderRequest(text)===undefined
-      && !/^(?:да(?:,?\s+(?:запиши|сохрани))?|подтверждаю|сохрани|запиши|нет|отмена|отмени|(?:пока )?не (?:сохраняй|записывай|напоминай))[.!]*$/iu.test(text)
+      && !/^(?:да,?\s+(?:запиши|сохрани)|подтверждаю|сохрани|запиши|отмена|отмени|(?:пока )?не (?:сохраняй|записывай|напоминай))[.!]*$/iu.test(text)
       && !/^(?:найди|покажи|создай|измени|отметь|пометь|перенеси|перемести|отмени|удали|переименуй|архивируй|заверши|ищи)\s/iu.test(text)) {
       const chat=dialog.start(owner,directId,text);
       if (chat) return chat;
@@ -556,12 +556,20 @@ ${result.title}`;
   });
 
   bot.on('message:text', async (ctx) => {
-    const text = ctx.message.text.trim();
-    if (!text || text.startsWith('/')) return;
-    if (text.length > 4096) return void ctx.reply('Слишком длинное сообщение, разбей его на части.');
     const owner = String(ctx.from.id);
+    const chatting = dialog.enabled(owner);
+    const raw = chatting ? ctx.message.text.replace(/\r\n/g,'\n') : ctx.message.text;
+    const text = raw.trim();
+    if (chatting && /[\x00-\x09\x0b-\x1f\x7f-\x9f]/u.test(raw))
+      return void ctx.reply('Убери управляющие символы. Переносы строк разрешены.');
+    if (!text || text.startsWith('/')) return;
+    if (text.length > 4096) return void ctx.reply('Сообщение длиннее 4096 символов. Разбей его на части.');
     const replied = ctx.message.reply_to_message;
     const relevantReply = replied && (replied.from?.id === ctx.me.id || replied.from?.id === ctx.from.id);
+    // Do not let untrusted references fall through to a fresh cloud draft.
+    if (chatting && (ctx.message.external_reply || ctx.message.via_bot ||
+        (replied && (!relevantReply || !('text' in replied) || !replied.text)) || (ctx.message.quote && !relevantReply)))
+      return void ctx.reply('Для беседы напиши сообщение без цитаты или ссылки на другой чат.');
     const result = takeText(ctx.update.update_id, owner, text, ctx.chat.id, ctx.message.date * 1000,
       relevantReply ? replied.message_id : undefined,
       relevantReply && 'text' in replied ? replied.text : undefined,

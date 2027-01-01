@@ -22,7 +22,7 @@ test('private Telegram chat: opt-in, two bounded pairs, restart, revocation and 
     const bot=startTelegramBot({token:'123:fixture',db:store.db,log:console});
     bot.botInfo={id:123,is_bot:true,first_name:'Test',username:'test_bot'} as typeof bot.botInfo;
     bot.api.config.use(async (_prev,method,payload:any)=>{
-      if (method==='editMessageReplyMarkup') return {ok:true,result:true} as any;
+      if (method==='editMessageReplyMarkup'||method==='editMessageText') return {ok:true,result:true} as any;
       assert.equal(method,'sendMessage');
       sent.push(payload.text);
       beforeAck();
@@ -40,11 +40,11 @@ test('private Telegram chat: opt-in, two bounded pairs, restart, revocation and 
     calls.push(data);
     await during();
     if(data.current==='busy') return new Response(null,{status:429});
-    const decision=data.current==='inject'?{action:'create_category',name:'evil'}:{action:'reply',text:'ответ '+data.current};
+    const decision=data.current==='inject'?{action:'create_category',name:'evil'}:{action:'reply',text:'ответ '+data.current.slice(0,50)};
     return Response.json({candidates:[{content:{parts:[{thought:true,text:'private'},{text:JSON.stringify({decision})}]}}]});
   });
   const send=(text:string,owner=11,extra={},id=++n)=>bot.handleUpdate({update_id:id,message:{
-    message_id:id,from:{id:owner,is_bot:false,first_name:'T'},chat:{type:'private',id:owner},text,date:1700000000,
+    message_id:id,from:{id:owner,is_bot:false,first_name:'T'},chat:{type:'private',id:owner},text,date:Math.floor(Date.now()/1000),
     entities:text.startsWith('/')?[{type:'bot_command',offset:0,length:text.length}]:[],...extra,
   }} as any);
   const latest=()=>calls.at(-1)!;
@@ -57,6 +57,16 @@ test('private Telegram chat: opt-in, two bounded pairs, restart, revocation and 
   assert.match(sent.at(-1)!,/выключен.*\n.*Gemini/);
   const old=++n;
   await send('/chat_on');
+  await send('/chat_off@test_bot');
+  await send('/chat');
+  assert.match(sent.at(-1)!,/выключен/);
+  await send('/chat_on@other_bot');
+  await send('/chat@test_bot');
+  assert.match(sent.at(-1)!,/выключен/);
+  await send('/chat_on@TEST_BOT');
+  await send('/chat_off@other_bot');
+  await send('/chat');
+  assert.match(sent.at(-1)!,/включён/);
   await send('delayed',11,{},old);
   assert.equal(calls.length,0);
   const first=++n;
@@ -86,8 +96,28 @@ test('private Telegram chat: opt-in, two bounded pairs, restart, revocation and 
   assert.equal(store.db.prepare('SELECT count(*) FROM telegram_drafts').pluck().get(),0);
   const count=calls.length;
   await send('busy');
-  await send('я'.repeat(401));
+  await send('я'.repeat(4097));
+  assert.match(sent.at(-1)!,/4096/);
+  await send('не\u0000льзя');
+  assert.match(sent.at(-1)!,/управляющие/);
+  await send('цитата',11,{external_reply:{},quote:{text:'private'}});
+  await send('да',11,{reply_to_message:{message_id:1,from:{id:123},text:'private'}});
   assert.equal(calls.length,count+1);
+  const long='界'.repeat(4094)+'\nа';
+  await send(long);
+  assert.equal(latest().current,long);
+  await send('да');
+  assert.equal(latest().history.at(-1)?.user,long);
+  await send('Нет!');
+  assert.equal(latest().current,'Нет!');
+  assert.equal(latest().history.at(-1)?.user,'да');
+  await send(long);
+  assert.ok(latest().history.every(x=>x.user!==long));
+  await send(long);
+  assert.deepEqual(latest(),{history:[],current:long});
+  assert.ok(calls.every(x=>Buffer.byteLength(JSON.stringify(x))<=16384));
+  await send('подтверждаю');
+  assert.match(sent.at(-1)!,/нет черновика/);
   wrongAck=true;
   await send('плохая квитанция');
   wrongAck=false;
@@ -98,7 +128,7 @@ test('private Telegram chat: opt-in, two bounded pairs, restart, revocation and 
   beforeAck=()=>{};
   await send('далее');
   assert.deepEqual(latest().history,[]);
-  during=async()=>{await send('/chat_off');await send('/chat_on');};
+  during=async()=>{await send('/chat_off@TEST_BOT');await send('/chat_on');};
   await send('отзыв');
   assert.ok(!sent.includes('ответ отзыв'));
   during=async()=>{};
@@ -111,9 +141,14 @@ test('private Telegram chat: opt-in, two bounded pairs, restart, revocation and 
   const total=calls.length;
   await send('forwarded',11,forwarded);
   await send('отмена');
-  await send('да');
-  await send('напомни завтра в 12 купить хлеб');
-  await send('отмена');
+  await send('напомни завтра в 12:30 купить хлеб');
+  await send('нет');
+  assert.match(sent.at(-1)!,/не сохраняю/);
+  await send('напомни завтра в 12:30 купить хлеб');
+  const confirm=++n;
+  await send('да',11,{},confirm);
+  await send('да',11,{},confirm);
+  assert.equal(store.db.prepare('SELECT count(*) FROM reminders').pluck().get(),1);
   assert.equal(calls.length,total);
   await send('после черновика');
   assert.deepEqual(latest().history,[]);
