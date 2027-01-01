@@ -18,7 +18,7 @@ export const turnPolicySchema = `
 
 // Server-only. The authenticated caller must attest this exact new, original message.
 // C2 rejects reuse of the event UUID even after deletion.
-const direct = z.object({
+export const directTurn = z.object({
   owner:z.string(), generation:z.number().int().positive().safe(), id:z.string().uuid(), source:z.literal('direct-user'), consent:z.literal('cloud-history'),
   message:z.string().min(1).max(400).refine(s=>!!s.trim() && !/[\u0000-\u001f\uD800-\uDFFF]/u.test(s)),
 }).strict();
@@ -42,8 +42,8 @@ export function turnPolicy(db:Database, authorize:()=>Grant|undefined) {
     try { return write ? tx.immediate() : tx.deferred(); } catch { return; }
   }
   return {
-    append(value:z.input<typeof direct>) {
-      const input=direct.safeParse(value);
+    append(value:z.input<typeof directTurn>) {
+      const input=directTurn.safeParse(value);
       if (!input.success) return;
       const {id,message}=input.data;
       return run(true,(owner,generation)=>input.data.owner===owner && input.data.generation===generation && db.prepare(`INSERT INTO agent_conversation_log

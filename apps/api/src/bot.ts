@@ -1,3 +1,4 @@
+import { cloudDialog } from './cloudDialog.js';
 import { isDeepStrictEqual } from 'node:util';
 import { Bot, Context, InlineKeyboard } from 'grammy';
 import type { Database } from 'better-sqlite3';
@@ -58,7 +59,24 @@ export function startTelegramBot({ token, db, log, webOrigin, apiBaseURL, routin
   bot.command('start', (ctx) =>
     ctx.reply('Пришли мысль. Я предложу, как её записать, или задам вопрос. Можно поправить меня сообщением или нажать «✓ Сохранить».', miniAppButton));
   bot.command('help', (ctx) =>
-    ctx.reply('Уточняй мысль обычным текстом. Чтобы сохранить, нажми «✓ Сохранить» или ответь «да». «Пока не сохраняй» отменяет черновик. Готовые записи доступны в приложении. Для напоминания напиши «Напомни завтра в 19:30 купить билеты». Список — /reminders.', miniAppButton));
+    ctx.reply('Уточняй мысль обычным текстом. Чтобы сохранить, нажми «✓ Сохранить» или ответь «да». «Пока не сохраняй» отменяет черновик. Готовые записи доступны в приложении. Для напоминания напиши «Напомни завтра в 19:30 купить билеты». Список — /reminders. Беседа с историей — /chat.', miniAppButton));
+
+  const dialog=cloudDialog(db,routing);
+  const chatHelp='По команде /chat_on новые обычные сообщения и до двух последних пар вопрос–ответ передаются в Gemini. До 4096 символов, можно в несколько строк. Не отправляй секреты и личные данные. Старую историю не передаю. Для записи скажи «запиши …», для напоминания — «напомни …». /chat_new — начать заново. /chat_off — отозвать согласие на историю. Обычный режим обработки записей не изменится.';
+  // grammY validates the command entity, including an optional @current_bot.
+  for (const command of ['chat','chat_on','chat_new','chat_off']) bot.command(command,async ctx=>{
+    const m=ctx.message!;
+    const owner=String(ctx.from!.id);
+    if (owner!==process.env.AI_CLOUD_OWNER_ID || m.forward_origin || m.via_bot || m.reply_to_message || m.external_reply || m.quote) return;
+    if (ctx.match && command!=='chat_off') return;
+    const result=db.transaction(()=>{
+      if (!drafts.claim(ctx.update.update_id)) return;
+      if ((command==='chat_on'||command==='chat_new') && drafts.get(owner))
+        return 'Сначала заверши текущий черновик или напиши «отмена».';
+      return dialog.change(owner,command,m.message_id);
+    }).immediate();
+    if (result) await ctx.reply(command==='chat' ? result+'\n'+chatHelp : result);
+  });
 
   function reminderList(owner: string) {
     const list = scheduled.active(owner);
@@ -362,10 +380,17 @@ ${result.title}`;
   }
 
   const takeText = db.transaction((updateId: number, owner: string, text: string, chatId: number, now: number,
-    replyingTo?: number, replyContext?: string, forwarded = false) => {
+    replyingTo?: number, replyContext?: string, forwarded = false, directId?:number) => {
     if (!drafts.claim(updateId)) return { action: 'ignore' } as const;
-    logConversation(db, owner, 'user', text, replyContext);
+    if (directId!==undefined && dialog.stale(owner,directId)) return { action:'ignore' } as const;
     const previous = drafts.get(owner);
+    if (!previous && directId!==undefined && !forwarded && !directSave(text) && reminderRequest(text)===undefined
+      && !/^(?:да,?\s+(?:запиши|сохрани)|подтверждаю|сохрани|запиши|отмена|отмени|(?:пока )?не (?:сохраняй|записывай|напоминай))[.!]*$/iu.test(text)
+      && !/^(?:найди|покажи|создай|измени|отметь|пометь|перенеси|перемести|отмени|удали|переименуй|архивируй|заверши|ищи)\s/iu.test(text)) {
+      const chat=dialog.start(owner,directId,text);
+      if (chat) return chat;
+    }
+    logConversation(db, owner, 'user', text, replyContext);
     // An ordinary forwarded message is a reference, not a new note. Keep it
     // only as dialogue context; the next user message contains the command.
     if (forwarded) {
@@ -531,18 +556,42 @@ ${result.title}`;
   });
 
   bot.on('message:text', async (ctx) => {
-    const text = ctx.message.text.trim();
-    if (!text || text.startsWith('/')) return;
-    if (text.length > 4096) return void ctx.reply('Слишком длинное сообщение, разбей его на части.');
     const owner = String(ctx.from.id);
+    const chatting = dialog.enabled(owner);
+    const raw = chatting ? ctx.message.text.replace(/\r\n/g,'\n') : ctx.message.text;
+    const text = raw.trim();
+    if (chatting && /[\x00-\x09\x0b-\x1f\x7f-\x9f]/u.test(raw))
+      return void ctx.reply('Убери управляющие символы. Переносы строк разрешены.');
+    if (!text || text.startsWith('/')) return;
+    if (text.length > 4096) return void ctx.reply('Сообщение длиннее 4096 символов. Разбей его на части.');
     const replied = ctx.message.reply_to_message;
     const relevantReply = replied && (replied.from?.id === ctx.me.id || replied.from?.id === ctx.from.id);
+    // Do not let untrusted references fall through to a fresh cloud draft.
+    if (chatting && (ctx.message.external_reply || ctx.message.via_bot ||
+        (replied && (!relevantReply || !('text' in replied) || !replied.text)) || (ctx.message.quote && !relevantReply)))
+      return void ctx.reply('Для беседы напиши сообщение без цитаты или ссылки на другой чат.');
     const result = takeText(ctx.update.update_id, owner, text, ctx.chat.id, ctx.message.date * 1000,
       relevantReply ? replied.message_id : undefined,
       relevantReply && 'text' in replied ? replied.text : undefined,
-      'forward_origin' in ctx.message && Boolean(ctx.message.forward_origin));
+      'forward_origin' in ctx.message && Boolean(ctx.message.forward_origin),
+      replied || ctx.message.external_reply || ctx.message.quote || ctx.message.via_bot ? undefined : ctx.message.message_id);
     switch (result.action) {
       case 'ignore': return;
+      case 'dialog': {
+        const answer=await planConversation({originalText:text,turns:[{text}]},[],reminderTimeZone,[],[],
+          {permitted:result.permitted},result.history);
+        if (!result.permitted()) return;
+        const decision=answer.turns[0].decision;
+        if (answer.source!=='gemini' || decision?.action!=='reply') {
+          await ctx.reply('Не удалось получить ответ Gemini. Ничего не выполнено.');
+          return;
+        }
+        const ack=await ctx.reply(decision.text,{link_preview_options:{is_disabled:true}});
+        if (ack.chat.type==='private' && ack.chat.id===ctx.from.id && ack.text===decision.text &&
+            Number.isSafeInteger(ack.message_id) && ack.message_id>ctx.message.message_id)
+          result.acknowledge(decision.text);
+        return;
+      }
       case 'forward-context':
         await clearDraftKeyboard(ctx, result.previous);
         await ctx.reply('Получил пересланное сообщение. Что сделать с этой записью или напоминанием?');
