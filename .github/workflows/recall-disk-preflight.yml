@@ -1,4 +1,4 @@
-name: Recall read-only disk check
+name: Recall unused images read-only inventory
 
 on:
   push:
@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Pinned SSH disk check
+      - name: Pinned SSH unused images inventory
         shell: bash
         env:
           AUDIT_SERVER: ${{ secrets.RECALL_SSH_HOST }}
@@ -80,33 +80,44 @@ jobs:
             > "$work/result" 2>/dev/null <<'REMOTE'
           set -eu
           set -f
-          # Aggregate only. No pruning, no container stops, no file reads beyond metadata.
-          printf 'disk_available_mib=%s\n' "$(df -Pm /var/lib/docker | awk 'NR==2{print $4}')"
-          docker system df --format '{{json .}}' | python3 -c '
-          import json,sys,re
-          for line in sys.stdin:
-              x=json.loads(line)
-              typ=x.get("Type","")
-              if typ not in ("Images","Containers","Local Volumes","Build Cache"): raise SystemExit(2)
-              vals=[x.get(k,"") for k in ("TotalCount","Active","Size","Reclaimable")]
-              if any(not re.fullmatch(r"[0-9A-Za-z.()% ]+",v) for v in vals): raise SystemExit(3)
-              print("type="+typ+"; total="+vals[0]+"; active="+vals[1]+"; size="+vals[2]+"; reclaimable="+vals[3])
-          '
+          python3 - <<'PY'
+          import subprocess,json,re,datetime
+          def run(*cmd): return subprocess.check_output(cmd,text=True)
+          ids=sorted(set(run("docker","image","ls","-a","-q","--no-trunc").splitlines()))
+          containers=run("docker","ps","-a","-q").splitlines()
+          used=set()
+          if containers:
+              used=set(run("docker","inspect","--type","container","--format","{{.Image}}",*containers).splitlines())
+          if len(ids)>50: raise SystemExit(2)
+          for i in ids:
+              if i in used: continue
+              # Only fields necessary to identify an image, no environment/labels.
+              v=json.loads(run("docker","image","inspect","--format","{{json .RepoTags}}",i))
+              size=run("docker","image","inspect","--format","{{.Size}}",i).strip()
+              created=run("docker","image","inspect","--format","{{.Created}}",i).strip()[:10]
+              if not re.fullmatch(r"sha256:[a-f0-9]{64}",i) or not re.fullmatch(r"[0-9]+",size) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",created): raise SystemExit(3)
+              safe=[]
+              for tag in v or []:
+                  if not re.fullmatch(r"[a-zA-Z0-9._:/-]{1,180}",tag): raise SystemExit(4)
+                  # Preserve only the known project name and ordinary tag metadata.
+                  leaf=tag.rsplit("/",1)[-1]
+                  name,_,label=leaf.partition(":")
+                  if not re.fullmatch(r"(?i)(?:gymbro[-_a-z0-9]*|recall[-_a-z0-9]*|management[-_a-z0-9]*|ideaflow[-_a-z0-9]*|nginx|node|python|telegram[-_a-z0-9]*)",name):
+                      name="other"
+                  if not re.fullmatch(r"[a-zA-Z0-9._-]{1,80}",label): label="redacted"
+                  safe.append(name+":"+label)
+              print("unused="+i[7:19]+" size_bytes="+size+" created="+created+" tags="+(",".join(safe) or "untagged"))
+          PY
           REMOTE
           then
-            echo "Check blocked: SSH or read-only disk report failed."
+            echo "Check blocked: SSH or unused image metadata inspection failed."
             exit 1
           fi
           python3 - "$work/result" <<'PY'
-          import pathlib, re, sys
+          import pathlib,re,sys
           f=pathlib.Path(sys.argv[1])
-          if f.stat().st_size>1024: sys.exit("Invalid output")
+          if f.stat().st_size>12000: sys.exit("Invalid output")
           lines=f.read_text().splitlines()
-          if len(lines)!=5 or not re.fullmatch(r"disk_available_mib=[0-9]+",lines[0]): sys.exit("Invalid output")
-          types=set()
-          for ln in lines[1:]:
-              m=re.fullmatch(r"type=(Images|Containers|Local Volumes|Build Cache); total=[0-9]+; active=[0-9]+; size=[0-9A-Za-z.()% ]+; reclaimable=[0-9A-Za-z.()% ]+",ln)
-              if not m or m[1] in types: sys.exit("Invalid output")
-              types.add(m[1])
-          for ln in lines: print(ln)
+          if len(lines)>50 or any(not re.fullmatch(r"unused=[a-f0-9]{12} size_bytes=[0-9]+ created=\d{4}-\d{2}-\d{2} tags=[A-Za-z0-9._:,-]+",x) for x in lines): sys.exit("Invalid output")
+          for line in lines: print(line)
           PY
