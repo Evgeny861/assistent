@@ -255,6 +255,8 @@ test('input validation', async (t) => {
   assert.equal((await j('POST', base + '/api/entries', { text: '' })).status, 400);
   assert.equal((await j('POST', base + '/api/entries', { text: 'x'.repeat(10001) })).status, 400);
   assert.equal((await j('POST', base + '/api/entries', {})).status, 400);
+  assert.equal((await j('POST', base + '/api/entries', { text: 'private', policy: 'local-only' })).status, 200);
+  assert.equal((await j('POST', base + '/api/entries', { text: 'private', policy: 'cloud-eligible' })).status, 400);
   const ok = await j('POST', base + '/api/entries', { text: 'ok text' });
   const id = ok.data.id as string;
   assert.equal((await j('PATCH', base + `/api/entries/${id}`, { kind: 'bogus' })).status, 400);

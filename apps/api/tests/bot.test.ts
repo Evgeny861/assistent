@@ -89,14 +89,15 @@ type TelegramRequest = {
 };
 
 async function waitFor(check: () => boolean, description: string) {
-  const deadline = Date.now() + 5000;
-  while (!check() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  const deadline = performance.now() + 5000;
+  while (!check() && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(check(), description);
 }
 
 test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsolete buttons', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ideaflow-bot-test-'));
   process.env.DB_PATH = join(dir, 'bot.db');
+  process.env.AI_CLOUD_OWNER_ID = '111';
   process.env.GEMINI_API_KEY = 'test-gemini-key';
   process.env.TELEGRAM_ALLOWED_USER_IDS = '111,333';
   const { db, closeDb } = await import('../src/db.js');
@@ -126,6 +127,7 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
     if (!String(input).startsWith('https://generativelanguage.googleapis.com/')) return realFetch(input, init);
     const body = JSON.parse(String(init?.body));
     const data = JSON.parse(body.contents[0].parts[0].text.split('\n').at(-1));
+    assert.equal(Object.hasOwn(data, "replyContext"), false);
     const latest = data.turns.at(-1).text;
     const reminder = aiReminders.get(latest);
     const payload = reminder
@@ -166,6 +168,7 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   const queue: Record<string, unknown>[] = [];
   const calls: TelegramRequest[] = [];
   let messageId = 1000;
+  const cardTexts=new Map<number,string>();
   let rejectNextReminder = false;
   const mock = createServer((req, res) => {
     let body = '';
@@ -186,6 +189,11 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
         const args = body ? JSON.parse(body) : {};
         if (method === 'sendMessage') args.message_id = ++messageId;
         calls.push({ method, ...args });
+        if(method==='sendMessage' && args.link_preview_options?.is_disabled) cardTexts.set(args.message_id,args.text);
+        if(cardTexts.has(args.message_id) && ['sendMessage','editMessageReplyMarkup'].includes(method)){
+          return reply({ok:true,result:{...botMessage(args.message_id,Number(args.chat_id)),
+            text:cardTexts.get(args.message_id),reply_markup:args.reply_markup}});
+        }
         if (method === 'sendMessage' && args.text?.startsWith('🔔') && rejectNextReminder) {
           rejectNextReminder = false;
           return reply({ ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 45 } });
@@ -538,12 +546,12 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   // forwarded text, even if the LLM tries to select one.
   const duplicate = randomUUID();
   db.prepare(`INSERT INTO entries (id, owner_id, original_text, title, kind, project, status, tags,
-      ai_state, classification_source, created_at, updated_at, category_id)
+      ai_state, classification_source, created_at, updated_at, category_id,data_policy)
     SELECT ?, owner_id, original_text, title, kind, project, status, tags,
-      ai_state, classification_source, created_at, updated_at, category_id FROM entries WHERE id = ?`)
+      ai_state, classification_source, created_at, updated_at, category_id,data_policy FROM entries WHERE id = ?`)
     .run(duplicate, linked.id);
-  db.prepare(`INSERT INTO reminders (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at)
-    SELECT ?, owner_id, chat_id, due_at, time_zone, due_at FROM reminders WHERE entry_id = ?`)
+  db.prepare(`INSERT INTO reminders (entry_id, owner_id, chat_id, due_at, time_zone, next_attempt_at,data_policy)
+    SELECT ?, owner_id, chat_id, due_at, time_zone, due_at,data_policy FROM reminders WHERE entry_id = ?`)
     .run(duplicate, linked.id);
   const ambiguous = privateText(123, 111, 'перенеси на послезавтра');
   (ambiguous.message as Record<string, unknown>).reply_to_message = {
@@ -561,6 +569,9 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   const saved = addEntry('111', 'Проверить фильтр под мойкой', db, { classification: {
     title: 'Проверить фильтр под мойкой', kind: 'task', project: 'Дом', tags: [], confidence: 1,
   }, source: 'rules' });
+  // Anchor the Wednesday/Thursday reminder scenarios on Monday. Keep real
+  // polling timers and a monotonic waitFor deadline independent of mock Date.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-16T09:00:00Z') });
   const beforeLinkCount = entries().length;
   const quotedSearch = privateText(124, 111, 'Поставь для этой записи напоминание на среду на 11', 90007);
   (quotedSearch.message as Record<string, unknown>).reply_to_message = {
@@ -640,6 +651,10 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   await waitFor(() => geyserSearches().length === 1, 'single search result is sent');
   const [oldSearch] = geyserSearches();
   assert.match(oldSearch.text!, /Без категории/u);
+  // The mock records sendMessage before the bot receives the HTTP ACK and
+  // persists its search reference. Wait for the durable binding, then assert.
+  await waitFor(() => Boolean(db.prepare('SELECT entry_id FROM telegram_search_results WHERE chat_id = ? AND message_id = ?')
+    .get(111, oldSearch.message_id)), 'search result binding is persisted after Telegram ACK');
   assert.deepEqual(db.prepare('SELECT entry_id FROM telegram_search_results WHERE chat_id = ? AND message_id = ?')
     .get(111, oldSearch.message_id), { entry_id: originalGeyser.id });
 
@@ -687,6 +702,161 @@ test('Telegram drafts: discuss, correct, confirm once, cancel, and reject obsole
   const selected = calls.find((call) => call.text?.startsWith('Выбрана запись'))!;
   assert.deepEqual(db.prepare('SELECT entry_id FROM telegram_search_results WHERE chat_id = ? AND message_id = ?')
     .get(111, selected.message_id), { entry_id: geyserCopy.id });
+
+  // The same Telegram handlers must still require an explicit confirmation
+  // and reject a duplicate even when a local proposal is immediately ready.
+  await bot.stop();
+  let proposals = 0;
+  bot = startTelegramBot({ token: BOT_TOKEN, db, log, apiBaseURL: `http://127.0.0.1:${mockPort}`,
+    routing: { policy: 'local-only', local: async () => {
+      proposals++;
+      return { status: 'ok', value: { newTopic: true, reasoning: 'private-sentinel',
+        decision: { action: 'draft', classification: { title: 'Локальная проверка', kind: 'idea', confidence: 1 } } } };
+    } },
+  });
+  const count = entries().length;
+  const index = draftMessages().length;
+  queue.push(privateText(140, 111, 'Локальная проверка'));
+  const localDraft = await nextDraft(index);
+  assert.equal(entries().length, count);
+  assert.doesNotMatch(JSON.stringify(db.prepare('SELECT state FROM telegram_drafts').all()), /private-sentinel/);
+  const confirm = menu(localDraft)[0].callback_data;
+  queue.push(press(141, 111, localDraft.message_id, confirm), press(142, 111, localDraft.message_id, confirm));
+  await waitFor(() => calls.some(call => call.callback_query_id === '142'), 'duplicate processed');
+  assert.equal(proposals, 1);
+  assert.equal(db.prepare("SELECT data_policy FROM entries WHERE classification_source='local'").pluck().get(), 'local-only');
+  assert.equal(entries().length, count + 1);
+  assert.equal((entries().at(-1) as { classification_source: string }).classification_source, 'local');
+  assert.doesNotMatch(JSON.stringify(calls), /private-sentinel/);
+
+  const {telegramDrafts,prepareLocalPreview} = await import('../src/telegramDrafts.js');
+  const fresh = telegramDrafts(db,true).begin('111','Сохрани сразу: билеты');
+  const preview = prepareLocalPreview(db,'111',fresh.revision,'Europe/Moscow')!.preview(
+    JSON.stringify({decision:{action:'draft',classification:{title:'Билеты',kind:'note',confidence:1}}}))!;
+  assert.ok(preview.install(9901));
+  const callback = `draft:${preview.revision}:s`;
+  queue.push(press(143,333,9901,callback),press(144,111,9902,callback));
+  await waitFor(() => calls.some(call => call.callback_query_id === '144'), 'wrong preview rejected');
+  assert.equal(entries().length,count+1);
+  queue.push(press(145,111,9901,callback),press(146,111,9901,callback));
+  await waitFor(() => calls.some(call => call.callback_query_id === '146'), 'strict proposal confirmed once');
+  assert.equal(entries().length,count+2);
+  assert.equal(proposals,1);
+
+  const {runPlannerJob,deliverPreview}=await import('../src/telegramDrafts.js');
+  const privateDrafts=telegramDrafts(db,true);
+  const input=privateDrafts.begin('111','Запиши маршрут');
+  assert.equal(await runPlannerJob(db,'111',input.revision,'Europe/Moscow','',{
+    owner:'111',boot:randomUUID(),device:randomUUID(),timeoutMs:5000,
+    async admit({lease}){return {lease,status:'ready',reservation:randomUUID()};},
+    async infer({lease,reservation}){return {lease,reservation,raw:JSON.stringify({
+      decision:{action:'draft',classification:{title:'Маршрут',kind:'note',confidence:1}}})};}
+  }),'pending');
+  const rev=privateDrafts.get('111')!.revision;
+  const saveButton=`draft:${rev}:s`;
+  let actualId=0;
+  const previewDeliveryResult=await deliverPreview(db,'111',rev,async ({owner,revision,nonce,state})=>{
+    const message=await bot.api.sendMessage(Number(owner),'Предпросмотр · '+state.originalText);
+    actualId=message.message_id;
+    queue.push(privateText(147,111,'да'),press(148,111,actualId,saveButton));
+    await waitFor(()=>calls.some(call=>call.callback_query_id==='148'),'before activation');
+    if(message.chat.type!=='private') return;
+    return {owner:String(message.chat.id),chatType:message.chat.type,messageId:message.message_id,revision,nonce};
+  });
+  assert.equal(previewDeliveryResult,'installed');
+  assert.equal(entries().length,count+2);
+  assert.equal(privateDrafts.get('111')!.messageId,actualId);
+  await bot.api.editMessageReplyMarkup(111,actualId,{reply_markup:{inline_keyboard:[
+    [{text:'Сохранить',callback_data:saveButton}]]}});
+  queue.push(press(149,111,actualId,saveButton),press(150,111,actualId,saveButton));
+  await waitFor(()=>calls.some(call=>call.callback_query_id==='150'),'durable proposal confirmed once');
+  assert.equal(entries().length,count+3);
+  assert.equal(proposals,1);
+
+  const {deliverLocalCard}=await import('../src/bot.js');
+  const record=addEntry('111','Проверка маршрута',db);
+  const note={action:'draft',classification:{title:'Карта',kind:'note',confidence:1}};
+  let seq=151;
+  for(const [mode,decision,expected] of [
+    ['wrong-edit',note,'Записать'],['lost-send',note,'Записать'],['lost-edit',note,'Записать'],['cancel',note,'Записать'],
+    ['changed',note,'Записать'],['category',{action:'create_category',name:'Трекинг'},'Создать пустую'],
+    ['status',{action:'update_entry',entryId:record.id,status:'archived'},'Изменить запись'],
+    ['plan',{action:'plan',steps:[{tool:'create_category',name:'Кемпинг'}]},'Применить план'],
+    ['reminder',{action:'reminder',title:'Карта',when:'завтра в 13:00'},'Напомнить'],
+    ['note',note,'Записать']
+  ] as const){
+    const text=mode==='reminder'?'Напомни завтра в 13:00 взять карту':'Проверка маршрута';
+    const seed=privateDrafts.begin('111',text);
+    assert.equal(await runPlannerJob(db,'111',seed.revision,'Europe/Moscow',mode==='status'?'маршрута':'',{
+      owner:'111',boot:randomUUID(),device:randomUUID(),timeoutMs:5000,
+      async admit({lease}){return {lease,status:'ready',reservation:randomUUID()};},
+      async infer({lease,reservation}){return {lease,reservation,raw:JSON.stringify({decision})};}
+    }),'pending',mode);
+    const revision=privateDrafts.get('111')!.revision;
+    const prefix=mode==='reminder'?'remdraft':'draft';
+    const cb=`${prefix}:${revision}:s`;
+    let sent=0, edits=0, mid=0;
+    const api:Parameters<typeof deliverLocalCard>[1]={
+      async sendMessage(...args){
+        sent++;
+        const msg=await bot.api.sendMessage(...args);
+        mid=msg.message_id;
+        if(mode==='lost-send') throw Error('lost');
+        if(mode==='changed') addEntry('111','Контекст',db);
+        return msg;
+      },
+      async editMessageReplyMarkup(...args){
+        edits++;
+        const result=await bot.api.editMessageReplyMarkup(...args);
+        if(mode==='wrong-edit' && result!==true) return {...result,message_id:mid+1};
+        if(mode==='cancel') privateDrafts.remove('111',revision);
+        if(mode==='lost-edit') throw Error('lost');
+        return result;
+      }
+    };
+    assert.equal(await deliverLocalCard(db,api,'333',revision),'refused');
+    const result=await deliverLocalCard(db,api,'111',revision);
+    assert.ok(cardTexts.get(mid)?.startsWith(expected),mode);
+    assert.equal(calls.find(r=>r.method==='sendMessage'&&r.message_id===mid)?.reply_markup,undefined);
+    assert.equal(edits,['lost-send','changed'].includes(mode)?0:1);
+    assert.equal(await deliverLocalCard(db,api,'111',revision),'refused');
+    assert.equal(sent,1);
+    if(mode==='lost-edit'){
+      const {default:Database}=await import('better-sqlite3');
+      const reopened=new Database(join(dir,'bot.db'));
+      (await import('../src/dataPolicy.js')).configurePolicy(reopened);
+      try{
+        assert.equal(await deliverLocalCard(reopened,api,'111',revision),'refused');
+        assert.equal(telegramDrafts(reopened).get('111')!.state.previewDelivery?.phase,'editing');
+        assert.equal(sent,1);
+        assert.equal(edits,1);
+      }finally{reopened.close();}
+    }
+    if(['wrong-edit','lost-send','lost-edit','cancel','changed'].includes(mode)){
+      assert.equal(result,'unknown');
+      const n=entries().length;
+      queue.push(privateText(seq++,111,'да'),press(seq++,111,mid,cb));
+      await waitFor(()=>calls.some(r=>r.callback_query_id===String(seq-1)),'inactive');
+      assert.equal(entries().length,n);
+      continue;
+    }
+    assert.equal(result,'installed');
+    assert.equal(calls.find(r=>r.method==='editMessageReplyMarkup'&&r.message_id===mid)?.reply_markup?.inline_keyboard[0][0].callback_data,cb);
+    const wrong=press(seq++,111,mid,cb);
+    (wrong.callback_query as any).message.chat.id=333;
+    queue.push(wrong,press(seq++,333,mid,cb));
+    await waitFor(()=>calls.some(r=>r.callback_query_id===String(seq-1)),'foreign');
+    assert.equal(privateDrafts.get('111')?.revision,revision);
+    queue.push(press(seq++,111,mid,cb),press(seq++,111,mid,cb));
+    await waitFor(()=>calls.some(r=>r.callback_query_id===String(seq-1)),'confirmed');
+    if(mode==='status') assert.equal(db.prepare('SELECT status FROM entries WHERE id=?').pluck().get(record.id),'archived');
+    if(mode==='category'||mode==='plan') assert.equal(db.prepare('SELECT count(*) FROM categories WHERE owner_id=? AND name=?')
+      .pluck().get('111',mode==='plan'?'Кемпинг':'Трекинг'),1);
+    if(mode==='reminder') assert.equal(db.prepare("SELECT count(*) FROM reminders r JOIN entries e ON r.entry_id=e.id WHERE e.original_text=?").pluck().get(text),1);
+    if(mode==='note') assert.equal(db.prepare("SELECT count(*) FROM entries WHERE title='Карта' AND kind='note' AND data_policy='local-only'").pluck().get(),1);
+    assert.equal(privateDrafts.get('111'),undefined);
+  }
+  assert.equal(proposals,1);
 
 });
 

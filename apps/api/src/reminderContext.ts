@@ -24,9 +24,9 @@ function quoteLines(text: string) {
 }
 
 export function saveSearchReference(db: Database, owner: string, chatId: number, messageId: number, entryId: string | null) {
-  db.prepare(`INSERT INTO telegram_search_results (owner_id, chat_id, message_id, entry_id)
-    VALUES (?, ?, ?, (SELECT id FROM entries WHERE id = ? AND owner_id = ?))`)
-    .run(owner, chatId, messageId, entryId, owner);
+  db.prepare(`INSERT INTO telegram_search_results (owner_id, chat_id, message_id, entry_id, data_policy)
+    VALUES (?, ?, ?, (SELECT id FROM entries WHERE id = ? AND owner_id = ?), ai_policy(?))`)
+    .run(owner, chatId, messageId, entryId, owner, owner);
 }
 
 export function findSearchReference(db: Database, owner: string, chatId: number, messageId?: number) {

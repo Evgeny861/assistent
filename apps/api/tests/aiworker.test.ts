@@ -22,6 +22,7 @@ test('AI worker: crash recovery, backoff without fast retries, max attempts, con
   const dir = mkdtempSync(join(tmpdir(), 'ideaflow-ai-test-'));
   process.env.DB_PATH = join(dir, 'ai.db');
   process.env.GEMINI_API_KEY = 'test-key';
+  process.env.AI_CLOUD_OWNER_ID = '9';
   let geminiAvailable = false;
   t.mock.method(globalThis, 'fetch', async () => {
     if (!geminiAvailable) return new Response(null, { status: 404 });
@@ -33,8 +34,8 @@ test('AI worker: crash recovery, backoff without fast retries, max attempts, con
   const { classifyEntry } = await import('../src/classifier.js');
   t.after(() => { closeDb(); rmSync(dir, { recursive: true, force: true }); });
 
-  const ins = db.prepare('INSERT INTO entries (id,owner_id,original_text,title,kind,project,status,tags,ai_state,ai_attempts,next_ai_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)');
-  type Row = { id: string; owner_id: string; original_text: string; title: string; kind: string; project: string; tags: string; ai_state: string; ai_attempts: number; next_ai_at: string; created_at: string; updated_at: string };
+  const ins = db.prepare('INSERT INTO entries (id,owner_id,original_text,title,kind,project,status,tags,ai_state,ai_attempts,next_ai_at,created_at,updated_at,data_policy) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,ai_policy(\'9\'))');
+  type Row = { id: string; owner_id: string; original_text: string; title: string; kind: string; project: string; tags: string; classification_source: string | null; ai_state: string; ai_attempts: number; next_ai_at: string; created_at: string; updated_at: string };
   const getRow = (id: string) => db.prepare('SELECT * FROM entries WHERE id = ?').get(id) as Row | undefined;
 
   // 1) Crash recovery: pending rows left by a dead process are classified by a fresh worker.
@@ -99,4 +100,27 @@ test('AI worker: crash recovery, backoff without fast retries, max attempts, con
   const r5 = getRow(UUID5)!;
   assert.equal(r5.title, 'изменено пользователем', 'manual edit wins over stale classification');
   assert.equal(r5.ai_state, 'pending', 'skipped row stays pending for a future retry');
+
+  // The next tick may see the same pending row while the local transport
+  // is still waiting. Only the accepted classification reaches SQLite.
+  let requests = 0;
+  const localWorker = new AiWorker(db, { pollMs: 10 }, {
+    policy: 'local-only',
+    local: async () => {
+      requests++;
+      await new Promise(resolve => setTimeout(resolve, 60));
+      return { status: 'ok', value: { title: 'Концерт', kind: 'event', confidence: 1,
+        reasoning: 'private-sentinel', source: 'gemini' } };
+    },
+  });
+  localWorker.start();
+  try {
+    await waitFor(() => getRow(UUID5)?.ai_state === 'done', 5000);
+    assert.equal(requests, 1);
+    assert.equal(getRow(UUID5)?.classification_source, 'local');
+    assert.equal(getRow(UUID5)?.original_text, snapshot5.original_text);
+    assert.doesNotMatch(JSON.stringify(getRow(UUID5)), /private-sentinel/);
+  } finally {
+    localWorker.stop();
+  }
 });
