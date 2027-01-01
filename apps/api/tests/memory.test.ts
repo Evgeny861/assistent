@@ -16,7 +16,7 @@ test('memory across migrations, categories, owners, policies and reopen', async 
   const {db,addEntry,closeDb}=await import('../src/db.js');
   t.after(()=>{closeDb();rmSync(dir,{recursive:true,force:true});});
   const read=(query:string,mode:'local'|'cloud'='local')=>searchMemory(db,'11',query,mode)!;
-  assert.equal(db.prepare('SELECT max(version) FROM schema_migrations').pluck().get(),15);
+  assert.equal(db.prepare('SELECT max(version) FROM schema_migrations').pluck().get(),16);
   const old=addEntry('11','Памятка '+'пример '.repeat(80)+'Смета ремонта');
   db.prepare("UPDATE entries SET updated_at='2020',created_at='2020',status='archived' WHERE id=?").run(old.id);
   for(let i=0;i<55;i++) addEntry('11','Список '+i);
